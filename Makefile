@@ -19,6 +19,15 @@ mysh-debug: $(SRC) $(HDR)
 
 test: mysh
 	bash tests/run_tests.sh ./mysh
+
+format:
+	clang-format -i $(SRC) $(HDR)
+
+format-check:
+	clang-format --dry-run --Werror $(SRC) $(HDR)
+
+tidy:
+	clang-tidy $(SRC) -- $(CFLAGS) $(CPPFLAGS)
 	
 clean:
 	rm -f mysh mysh-debug
