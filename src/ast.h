@@ -1,54 +1,58 @@
 /*
-    ast.h — дерево команд (AST): типы, выделение памяти, печать.
-    Дерево — явная структура данных, строится парсером до исполнения.
-    Вся память дерева (узлы, массивы, строки) выделяется через ast_alloc и освобождается одним вызовом ast_list_free(корень),
-    поэтому по узлам дерево никогда не освобождают.
+    ast.h — дерево команд (AST): типы узлов, освобождение, печать.
+    Дерево строит парсер, выполняет исполнитель. 
+    Уровни дерева повторяют грамматику:
+
+    ast_list - элементы через ; & или перевод строки
+    and_or - конвейеры через && и ||
+    pipeline - команды через | и |&
+    command - простая команда или подоболочка ( список )
+
+    Каждый узел владеет своими массивами и строками; всё дерево
+    освобождается одним вызовом ast_list_free.
 */
 #ifndef AST_H
 #define AST_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 
-typedef struct ast_block ast_block;
+#include "word.h"
 
 typedef enum { 
-    REDIR_IN,
-    REDIR_OUT, 
-    REDIR_APPEND 
-} redir_op;
+    REDIR_IN, // <
+    REDIR_OUT, // >
+    REDIR_APPEND, // >>
+    REDIR_READWRITE, // <>
+    REDIR_ALL, // &>
+    REDIR_ALL_APPEND // &>>
+} redir_kind;
  
 typedef struct {
-    redir_op op;
-    char *file;
+    redir_kind kind;
+    word file;
 } redirection;
 
-typedef struct {
-    char **argv;   
-    size_t argv_count;
-    redirection *redirs;
-    size_t redirs_count;
-} simple_command;
-
 typedef struct ast_list ast_list;
-
-typedef struct {
-    ast_list *body;        
-    redirection *redirs;
-    size_t redirs_count;
-} subshell_command;
 
 typedef enum { 
     CMD_SIMPLE, 
     CMD_SUBSHELL 
-} command_type;
+} command_kind;
  
 typedef struct {
-    command_type type;
-    union {
-        simple_command simple;
-        subshell_command subshell;
-    } as;
+    command_kind kind;
+
+    word *words;
+    size_t word_count;
+
+    ast_list *body;
+
+    redirection *redirs;
+    size_t redir_count;
+
+    bool pipe_stderr;
 } command;
 
 typedef struct {
@@ -57,8 +61,8 @@ typedef struct {
 } pipeline;
  
 typedef enum { 
-    AND_IF_OP, 
-    OR_IF_OP 
+    OP_AND, 
+    OP_OR 
 } and_or_op;
  
 typedef struct {
@@ -67,26 +71,15 @@ typedef struct {
     size_t count;  
 } and_or;
 
-typedef enum {
-    SEP_SEQ,
-    SEP_BG, 
-    SEP_NONE 
-} list_sep;
+typedef struct {
+    and_or body;
+    bool background;
+} list_item;
 
 struct ast_list {
-    and_or *items;
-    list_sep *seps;  
+    list_item *items; 
     size_t count;
-    ast_block *mem; 
 };
-
-void *ast_alloc(ast_block **mem, size_t size);
-
-typedef struct { void *data; size_t n, cap; } ast_vec;
-
-void *ast_vec_add(ast_block **mem, ast_vec *v, size_t elem);
-
-char *ast_strdup(ast_block **mem, const char *s);
 
 void ast_list_free(ast_list *list);
 
