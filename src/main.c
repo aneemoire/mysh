@@ -14,24 +14,26 @@
 
 #include "shell.h"
 
+#define EXIT_USAGE 2
+
 int main(int argc, char **argv)
 {
-    run_mode mode = RUN_EXEC;
-    int i = 1;
+    run_mode mode = RUN_EXECUTE;
+    int arg = 1;
  
-    if (argc >= 2 && strcmp(argv[1], "--dump-tokens") == 0) {
+    if (arg < argc && strcmp(argv[arg], "--dump-tokens") == 0) {
         mode = RUN_DUMP_TOKENS;
-        i = 2;
-    } else if (argc >= 2 && strcmp(argv[1], "--dump-ast") == 0) {
+        arg++;
+    } else if (arg < argc && strcmp(argv[arg], "--dump-ast") == 0) {
         mode = RUN_DUMP_AST;
-        i = 2;
+        arg++;
     }
- 
-    if (argc == i + 2 && strcmp(argv[i], "-c") == 0)
-        return shell_run_string(argv[i + 1], mode);
-    if (argc == i)
+
+    if (arg == argc)
         return shell_run_stdin(mode);
+    if (arg + 2 == argc && strcmp(argv[arg], "-c") == 0)
+        return shell_run_string(argv[arg + 1], mode);
  
     fprintf(stderr, "usage: mysh [-c 'command'] | mysh --dump-tokens|--dump-ast [-c 'command']\n");
-    return 1;
+    return EXIT_USAGE;
 }

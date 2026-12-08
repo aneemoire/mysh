@@ -1,196 +1,207 @@
 /*
-    shell.c - главный цикл интерпретатора
+    shell.c - главный цикл интерпретатора.
+
+    Строки копятся в буфере pending, пока команда не станет законченной:
+    лексер или парсер отвечают "не закончено", если ввод оборвался внутри
+    кавычек, скобок или после оператора вроде | и &&. 
+    Законченная команда выполняется, буфер очищается.
 */
 #include "shell.h"
 
-#include <stdbool.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include "ast.h"
 #include "executor.h"
 #include "jobs.h"
 #include "lexer.h"
+#include "lineedit.h"
 #include "mysh_getline.h"
 #include "parser.h"
+#include "strbuf.h"
+#include "xalloc.h"
 
-#define EXIT_GENERAL 1 // нехватка памяти и прочие ошибки самого интерпретатора
-#define EXIT_SYNTAX  2 // синтаксическая ошибка
-
-static const char *PROMPT_PRIMARY = "mysh> ";
-static const char *PROMPT_SECONDARY = "> ";
+#define EXIT_SYNTAX_ERROR 2
+#define EXIT_INTERRUPTED 130 // 128 + SIGINT: строку отменили Ctrl-C 
+#define ERROR_TEXT_SIZE 128
+#define PROMPT_SIZE 4096
+#define SECONDARY_PROMPT  "> "
+#define EOF_ERROR "mysh: syntax error: unexpected end of file\n"
 
 typedef enum {
-    OUT_DONE,  
-    OUT_INCOMPLETE,
-    OUT_SYNTAX_ERROR, 
-    OUT_FATAL, 
-    OUT_EXIT 
-} outcome;
+    TEXT_DONE,  
+    TEXT_INCOMPLETE,
+    TEXT_SYNTAX_ERROR, 
+} text_result;
 
-// парсит токены и выполняет или печатает результат
-static outcome run_tokens(const token_list *tokens, run_mode mode, exec_ctx *ctx, int *rc)
-{
-    ast_list tree;
-    char *error = NULL;
-
-    switch (parse(tokens, &tree, &error)) {
-    case PARSE_OK:
-        break;
-    case PARSE_SYNTAX_ERROR:
-        fprintf(stderr, "mysh: %s\n", error);
-        free(error);
-        *rc = EXIT_SYNTAX;
-        return OUT_SYNTAX_ERROR;
-    case PARSE_NOMEM:
-        fprintf(stderr, "mysh: out of memory\n");
-        *rc = EXIT_GENERAL;
-        return OUT_FATAL;
-    }
-    if (mode == RUN_DUMP_AST) {
-        ast_list_dump(&tree, stdout);
-        *rc = 0;
-    } else if (tree.count == 0) {
-        *rc = ctx->last_status;
-    } else {
-        *rc = exec_list(&tree, ctx);
-    }
-    ast_list_free(&tree);
-    return ctx->exit_requested ? OUT_EXIT : OUT_DONE;
-}
-
-// обрабатывает одну полную команду
-static outcome process(const char *input, run_mode mode, exec_ctx *ctx, int *rc, lex_status *lex_st)
+// Прогоняет текст через все фазы
+static text_result run_text(const char *text, run_mode mode, shell_state *sh)
 {
     token_list tokens;
-    outcome out;
 
-    *lex_st = lex(input, &tokens);
-    if (*lex_st == LEX_UNCLOSED_QUOTE || *lex_st == LEX_TRAILING_ESCAPE)
-        return OUT_INCOMPLETE;
-    if (*lex_st == LEX_UNSUPPORTED_FD) {
-    fprintf(stderr, "mysh: %s\n", lex_status_message(*lex_st));
-    *rc = EXIT_SYNTAX;
-    return OUT_SYNTAX_ERROR;
-    }
+    if (lex(text, &tokens) == LEX_INCOMPLETE)
+        return TEXT_INCOMPLETE;
     if (mode == RUN_DUMP_TOKENS) {
         token_list_dump(&tokens, stdout);
-        *rc = 0;
-        out = OUT_DONE;
-    } else {
-        out = run_tokens(&tokens, mode, ctx, rc);
+        token_list_free(&tokens);
+        return TEXT_DONE;
     }
+
+    ast_list tree;
+    char error[ERROR_TEXT_SIZE];
+    parse_status st = parse(&tokens, &tree, error, sizeof error);
     token_list_free(&tokens);
-    return out;
-}
 
-static bool runtime_init(bool interactive, run_mode mode)
-{
-    if (mode != RUN_EXEC)
-        return false;
-    return jobs_init(interactive) == 0 && interactive;
-}
-
-int shell_run_string(const char *input, run_mode mode)
-{
-    exec_ctx ctx = { .job_control = runtime_init(false, mode) };
-    lex_status lex_st;
-    outcome out;
-    int rc = 0;
-
-    out = process(input, mode, &ctx, &rc, &lex_st);
-    if (out == OUT_INCOMPLETE) {
-        fprintf(stderr, "mysh: %s\n", lex_status_message(lex_st));
-        return EXIT_SYNTAX;
+    if (st == PARSE_INCOMPLETE)
+        return TEXT_INCOMPLETE;
+    if (st == PARSE_ERROR) {
+        fprintf(stderr, "mysh: %s\n", error);
+        sh->last_status = EXIT_SYNTAX_ERROR;
+        return TEXT_SYNTAX_ERROR;
     }
-    return out == OUT_EXIT ? ctx.exit_code : rc;
+
+    if (mode == RUN_DUMP_AST)
+        ast_list_dump(&tree, stdout);
+    else
+        exec_list(&tree, sh);
+    ast_list_free(&tree);
+    return TEXT_DONE;
 }
 
-static bool append(char **acc, size_t *acc_len, const char *line, size_t n)
+static int final_status(const shell_state *sh)
 {
-    char *p = realloc(*acc, *acc_len + n + 1);
+    return sh->exit_requested ? sh->exit_code : sh->last_status;
+}
 
-    if (p == NULL)
+int shell_run_string(const char *text, run_mode mode)
+{
+    shell_state sh = {0};
+
+    if (mode == RUN_EXECUTE)
+        jobs_init(false);
+
+    switch (run_text(text, mode, &sh)) {
+    case TEXT_INCOMPLETE:
+        fputs(EOF_ERROR, stderr);
+        return EXIT_SYNTAX_ERROR;
+    case TEXT_SYNTAX_ERROR:
+        return EXIT_SYNTAX_ERROR;
+    case TEXT_DONE:
+        break;
+    }
+    return final_status(&sh);
+}
+
+// Приглашение: "/текущий/каталог$ " или "> " для продолжения команды.
+static char *make_prompt(bool continuation)
+{
+    char dir[PROMPT_SIZE];
+    strbuf prompt;
+
+    if (continuation)
+        return xstrdup(SECONDARY_PROMPT);
+    strbuf_init(&prompt);
+    strbuf_append(&prompt, getcwd(dir, sizeof dir) != NULL ? dir : "mysh");
+    strbuf_append(&prompt, "$ ");
+    return prompt.data;
+}
+
+// Читает следующую строку без '\n': с терминала через редактор строки, иначе собственным mysh_getline.
+static line_status read_line(const shell_state *sh, bool continuation, char **line)
+{
+    if (sh->interactive) {
+        char *prompt = make_prompt(continuation);
+        line_status st = lineedit_read(prompt, line);
+        free(prompt);
+        return st;
+    }
+
+    size_t cap = 0;
+    *line = NULL;
+    long n = mysh_getline(line, &cap, stdin);
+    if (n < 0) {
+        if (ferror(stdin))
+            fprintf(stderr, "mysh: read: %s\n", strerror(errno));
+        free(*line);
+        *line = NULL;
+        return LINE_EOF;
+    }
+    if (n > 0 && (*line)[n - 1] == '\n')
+        (*line)[n - 1] = '\0';
+    return LINE_OK;
+}
+
+// Конец ввода (Ctrl-D) на пустой строке. Возвращает true, если пора выйти; при остановленных заданиях первый раз только предупреждает.
+static bool accept_eof(shell_state *sh)
+{
+    if (sh->job_control && jobs_have_stopped() && !sh->exit_warned) {
+        fprintf(stderr, "mysh: There are stopped jobs.\n");
+        sh->exit_warned = true;
         return false;
-    memcpy(p + *acc_len, line, n + 1);
-    *acc = p;
-    *acc_len += n;
-    return true;
-}
-
-static void prompt(bool interactive, const char *text)
-{
-    if (interactive)
-        fputs(text, stderr);
-}
-
-static bool eof_blocked_by_jobs(exec_ctx *ctx)
-{
-    if (!ctx->job_control || ctx->exit_warned || !jobs_has_stopped())
-        return false;
-    fprintf(stderr, "\nmysh: There are stopped jobs.\n");
-    ctx->exit_warned = true;
+    }
+    if (sh->interactive)
+        fputs("exit\n", stderr);
     return true;
 }
 
 int shell_run_stdin(run_mode mode)
 {
-    const bool interactive = isatty(STDIN_FILENO);
-    exec_ctx ctx = { .job_control = runtime_init(interactive, mode) };
-    char *line = NULL, *acc = NULL;
-    size_t line_cap = 0, acc_len = 0;
-    long n;
+    shell_state sh = {0};
+    strbuf pending;
 
-    if (!interactive)
+    if (mode == RUN_EXECUTE) {
+        sh.interactive = isatty(STDIN_FILENO);
+        sh.job_control = jobs_init(sh.interactive);
+    }
+    if (!sh.interactive)
         setvbuf(stdin, NULL, _IONBF, 0);
 
-    if (ctx.job_control)
-        jobs_notify();
-    prompt(interactive, PROMPT_PRIMARY);
+    strbuf_init(&pending);
     for (;;) {
-        lex_status lex_st;
-        int rc = ctx.last_status;
-        outcome out;
+        bool continuation = pending.len > 0;
+        char *line;
 
-        n = mysh_getline(&line, &line_cap, stdin);
-        if (n == -1) {
-            if (acc_len == 0 && eof_blocked_by_jobs(&ctx)) {
-                clearerr(stdin);
-                prompt(interactive, PROMPT_PRIMARY);
-                continue;
-            }
-            break;
-        }
-        if (!append(&acc, &acc_len, line, (size_t)n)) {
-            fprintf(stderr, "mysh: out of memory\n");
-            ctx.last_status = EXIT_GENERAL;
-            goto done;
-        }
-        out = process(acc, mode, &ctx, &rc, &lex_st);
-        if (out == OUT_INCOMPLETE) {
-            prompt(interactive, PROMPT_SECONDARY);
+        if (sh.job_control && !continuation)
+            jobs_notify();
+
+        line_status st = read_line(&sh, continuation, &line);
+        if (st == LINE_CANCELLED) {
+            strbuf_clear(&pending);
+            sh.last_status = EXIT_INTERRUPTED;
             continue;
         }
-        ctx.last_status = out == OUT_EXIT ? ctx.exit_code : rc;
+        if (st == LINE_EOF) {
+            if (continuation) {
+                fputs(EOF_ERROR, stderr);
+                sh.last_status = EXIT_SYNTAX_ERROR;
+                if (!sh.interactive)
+                    break;
+                strbuf_clear(&pending);
+                continue;
+            }
+            if (accept_eof(&sh))
+                break;
+            continue;
+        }
 
-        if (out == OUT_FATAL || out == OUT_EXIT || (out == OUT_SYNTAX_ERROR && !interactive))
-            goto done;
-        acc_len = 0;
-        if (ctx.job_control)
-            jobs_notify(); // уведомления о фоновых заданиях - перед приглашением
-        prompt(interactive, PROMPT_PRIMARY);
-    }
+        strbuf_append(&pending, line);
+        strbuf_push(&pending, '\n');
+        free(line);
 
-    if (acc_len > 0) {
-        fprintf(stderr, "mysh: syntax error: unexpected EOF\n");
-        ctx.last_status = EXIT_SYNTAX;
+        text_result r = run_text(pending.data, mode, &sh);
+        if (r == TEXT_INCOMPLETE)
+            continue;
+        strbuf_clear(&pending);
+        if ((r == TEXT_SYNTAX_ERROR && !sh.interactive) || sh.exit_requested)
+            break;
     }
-    if (interactive)
-        fputs("exit\n", stderr);
-done:
-    free(line);
-    free(acc);
-    return ctx.last_status;
+    strbuf_free(&pending);
+
+    if (sh.interactive)
+        jobs_hangup_all();
+    return final_status(&sh);
 }
