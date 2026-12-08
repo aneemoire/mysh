@@ -159,6 +159,25 @@ check_rc() {
         fail "stdout отличается от bash: $(printf '%q' "$cmd")"
     fi
 }
+
+check_expect() {
+    local cmd=$1 want_out=$2 want_rc=$3 mout merr mrc
+
+    total=$((total + 1))
+    merr=$(mktemp)
+    mout=$("$MYSH" -c "$cmd" 2>"$merr" </dev/null); mrc=$?
+    if [ "$mrc" -ne "$want_rc" ]; then
+        fail "код возврата: ожидался $want_rc, mysh $mrc: $(printf '%q' "$cmd")
+"
+    elif [ "$mout" != "$want_out" ]; then
+        fail "stdout отличается от ожидаемого: $(printf '%q' "$cmd")"
+        diff <(printf '%s\n' "$want_out") <(printf '%s\n' "$mout") | sed 's/^/
+   /'
+    elif [ -s "$merr" ]; then
+        fail "лишний вывод в stderr: $(printf '%q' "$cmd")"
+    fi
+    rm -f "$merr"
+}
  
 check_run 'true'
 check_run 'false'
@@ -485,12 +504,19 @@ check_run 'echo a | cat | cat & wait'
 check_run 'sleep 0.1 & jobs; wait'
 check_run 'sleep 0.1 & sleep 0.2 & jobs; wait'
 check_run 'sleep 0.1 & wait; jobs'
-check_run 'sleep 0.1 & sleep 0.4; jobs'
-check_run 'sleep 0.1 & sleep 0.1 & sleep 0.4; jobs'
-check_run 'sh -c "exit 3" & sleep 0.3; wait %1'
-check_run 'sh -c "exit 3" & sleep 0.3; jobs; wait %1'
+check_expect 'sleep 0.1 & sleep 0.4; jobs' \
+'[1]+  Done                    sleep 0.1' 0
+check_expect 'sleep 0.1 & sleep 0.1 & sleep 0.4; jobs' \
+'[1]-  Done                    sleep 0.1
+[2]+  Done                    sleep 0.1' 0
+check_expect 'sh -c "exit 3" & sleep 0.3; wait %1' '' 3
+check_expect 'sh -c "exit 3" & sleep 0.3; jobs; wait %1' \
+'[1]+  Exit 3                  sh -c "exit 3"' 3
 check_run 'sh -c "exit 3" & sleep 0.3; wait'
-check_run 'sleep 0.1 & sleep 0.4; echo x; jobs; echo y'
+check_expect 'sleep 0.1 & sleep 0.4; echo x; jobs; echo y' \
+'x
+[1]+  Done                    sleep 0.1
+y' 0
 check_run 'sleep 0.1 && echo x & jobs; wait'
 check_run 'jobs'
 check_run 'fg'
@@ -532,6 +558,33 @@ if command -v ps >/dev/null 2>&1; then
         *Z*) fail "после фонового задания остались зомби: $got" ;;
     esac
 fi
+
+echo "== 4з. новое в ТЗ v1.0: |& <> &> &>> exec umask disown =="
+
+check_run "sh -c 'echo out; echo err >&2' |& cat"
+check_run "sh -c 'echo err >&2' |& wc -l"
+check_files '' "sh -c 'echo out; echo err >&2' > f |& cat"
+check_files '' "sh -c 'echo out; echo err >&2' &> f"
+check_files 'echo old > f' "sh -c 'echo out; echo err >&2' &>> f"
+check_files '' 'cat nosuchfile_xyz &> f'
+check_files 'echo abc > f' 'cat <> f'
+check_files '' 'cat <> newfile'
+check_files '' 'echo hi &> nosuchdir/f'
+check_files '' 'echo a > f; (echo b; echo c) &>> f'
+check_run 'exec echo replaced; echo not_shown'
+check_run 'exec nosuchcmd_xyz; echo not_shown'
+check_rc 'exec /etc; echo not_shown'
+check_run 'exec; echo still_here'
+check_files '' 'exec > log; echo a; echo b'
+check_run 'umask 027; umask'
+check_run 'umask 0; umask'
+check_run 'umask 999'
+check_rc 'umask abc'
+check_run '(umask 077); umask'
+check_files '' 'umask 077; echo x > f'
+check_run 'sleep 0.1 & disown; jobs; wait; echo ok'
+check_run 'disown'
+check_run 'disown %3'
 
 echo "== 5. команды из stdin (mysh < файл): сверка с bash =="
 
@@ -576,6 +629,13 @@ check_stdin $'sleep 0.1 &\nwait\necho x\n'
 check_stdin $'cat &\nwait\necho x\n'
 check_stdin $'echo a > /dev/null\necho b\n'
 check_stdin $'exit 2\n'
+check_stdin $'echo a |\ncat\n'
+check_stdin $'(echo b\necho c)\n'
+check_stdin $'echo d &&\necho e\n'
+check_stdin $'echo f ||\n\necho g\necho h\n'
+check_stdin $'echo a |\n'
+check_stdin $'(echo a\n'
+check_stdin $'echo ok\necho )\necho never\n'
 
 echo "== 6. интерактивный режим (псевдотерминал) =="
 
@@ -612,7 +672,7 @@ pty_rc() {
 
 if command -v script >/dev/null 2>&1; then
     pty_run 'echo hello\n' @0.2 'echo a | cat\n' @0.2 'exit 3\n' @0.2
-    pty_expect 'простая команда' '(^|> )hello$'
+    pty_expect 'простая команда' '(^|[$>] )hello$'
     pty_expect 'конвейер' '^a$'
     pty_rc 'exit 3' 3
 
@@ -633,7 +693,7 @@ if command -v script >/dev/null 2>&1; then
     pty_rc 'выход после заданий' 5
 
     pty_run 'sleep 0.3 &\n' @0.8 'echo x\n' @0.2 'jobs\n' @0.2 'exit\n' @0.2
-    pty_expect 'строка запуска в фоне' '(^|> )\[1\] [0-9]+$'
+    pty_expect 'строка запуска в фоне' '(^|[$>] )\[1\] [0-9]+$'
     pty_expect 'уведомление Done перед приглашением' '\[1\]\+ +Done +sleep 0.3'
     pty_reject 'уведомлённое задание удалено' '^\[1\][+-] +Done.*\n.*Done'
 
@@ -643,7 +703,7 @@ if command -v script >/dev/null 2>&1; then
     pty_expect 'уведомление о завершении по сигналу' 'Terminated +sleep 10[01]'
 
     pty_run 'sleep 100 &\n' 'kill %1\n' 'wait %1\n' 'echo ok\n' @0.2 'sleep 0.2 &\n' 'wait\n' 'echo ok2\n' 'exit\n' @0.2
-    pty_expect 'wait после kill' '(^|> )ok$'
+    pty_expect 'wait после kill' '(^|[$>] )ok$'
     pty_expect 'wait без аргументов' '(^|> )ok2$'
 
     pty_run 'fg\n' 'bg\n' 'fg %7\n' 'exit\n' @0.2
@@ -660,7 +720,7 @@ if command -v script >/dev/null 2>&1; then
     pty_rc 'повторный Ctrl-D завершает работу (код последней команды)' 148
 
     pty_run @0.2 '\004' @0.3
-    pty_expect 'Ctrl-D печатает exit' '(^|> )exit$'
+    pty_expect 'Ctrl-D печатает exit' '(^|[$>] )exit$'
     pty_rc 'Ctrl-D' 0
 
     pty_run 'sleep 100 | cat\n' @0.4 '\032' @0.3 'jobs\n' @0.3 'fg\n' @0.4 '\003' @0.3 'echo alive\n' @0.2 'exit\n' @0.2
@@ -670,7 +730,7 @@ if command -v script >/dev/null 2>&1; then
 
     pty_run '(echo a; echo b) | cat\n' @0.2 'sleep 0.2 && echo done &\n' @0.2 @0.6 'echo x\n' @0.2 'exit\n' @0.2
     pty_expect 'подоболочка в конвейере' '^b$'
-    pty_expect 'цепочка в фоне выполнилась' '(^|> )done$'
+    pty_expect 'цепочка в фоне выполнилась' '(^|[>$] )done$'
     pty_expect 'цепочка в фоне - одно задание' '\[1\] [0-9]+'
 else
     echo "утилита script не найдена: группа пропущена"

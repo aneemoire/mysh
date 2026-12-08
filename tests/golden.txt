@@ -144,4 +144,36 @@ SIMPLE argv=[echo b]
 === ast_error --dump-ast
 echo a | | b
 --- expected
-mysh: syntax error: expected a command name
+mysh: syntax error near unexpected token `|'
+
+=== tokens_new_operators --dump-tokens
+a|&b <>f &>g &>>h ||c
+--- expected
+WORD    [a]
+PIPE_ERR |&
+WORD    [b]
+LESSGREAT <>
+WORD    [f]
+AMP_GREAT &>
+WORD    [g]
+AMP_DGREAT &>>
+WORD    [h]
+OR_IF   ||
+WORD    [c]
+EOF
+
+=== tokens_continuation --dump-tokens
+echo a\
+b
+--- expected
+WORD    [echo]
+WORD    [ab]
+EOF
+
+=== ast_pipe_stderr --dump-ast
+cmd > f |& cat &> all
+--- expected
+PIPELINE
+  SIMPLE argv=[cmd] >f
+  |&
+  SIMPLE argv=[cat] &>all
