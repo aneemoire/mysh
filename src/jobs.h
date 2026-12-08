@@ -4,16 +4,12 @@
     Задание - один конвейер, одна команда или одна подоболочка; состоит из
     одного или нескольких процессов. Модуль хранит таблицу заданий, собирает
     статусы процессов через waitpid, ждёт задания переднего плана, передаёт им
-    терминал и печатает состояния заданий. Здесь же настраиваются сигналы
-    (SIGCHLD и клавиатурные сигналы интерактивного режима): всё глобальное
-    состояние интерпретатора - таблица заданий и флаг, который выставляет
-    обработчик SIGCHLD, - заключено в этом модуле.
+    терминал и печатает состояния заданий.
 */
 #ifndef JOBS_H
 #define JOBS_H
 
 #include <stdbool.h>
-#include <stdio.h>
 #include <sys/types.h>
 
 typedef struct job job;
@@ -24,52 +20,70 @@ typedef enum {
     JOB_DONE
 } job_state;
 
-int jobs_init(bool job_control);
+// запуск интерпретатора и дочерних процессов 
+bool jobs_init(bool interactive);
 
-int jobs_child_signals_default(void);
+void jobs_setup_child(pid_t pgid, bool foreground, bool ignore_interrupts);
 
-int jobs_child_signals_ignore_keys(void);
+void jobs_reset_signals(void);
 
-void jobs_reset_after_fork(void);
+// жизнь задания
 
-job *jobs_create(char *text);
+job *job_create(char *text);
 
-bool jobs_reserve(job *j, size_t count);
+// Добавляет запущенный процесс; первый процесс задаёт группу задания
+void job_add_process(job *j, pid_t pid);
 
-void jobs_add_proc(job *j, pid_t pid);
+pid_t job_pgid(const job *j);
 
-void jobs_set_pgid(job *j, pid_t pgid);
+// Убивает задание после неудачного запуска и удаляет его.
+void job_abort(job *j);
 
-void jobs_abort(job *j);
+// Ждёт завершения или остановки задания на переднем плане и возвращает код возврата. Завершённое задание удаляется. 
+int job_run_foreground(job *j);
 
-int jobs_run_foreground(job *j);
+// Оставляет задание работать в фоне.
+void job_run_background(job *j);
 
-void jobs_background(job *j, bool announce);
+// таблица заданий
 
-void jobs_reap(void);
+// Собирает статусы завершившихся и остановившихся процессов, не блокируясь. 
+void jobs_update(void);
 
+// Печатает (перед приглашением) завершившиеся и новые остановленные фоновые задания; завершившиеся удаляет.
 void jobs_notify(void);
 
-void jobs_print_all(FILE *out);
+// Вывод встроенной команды jobs.
+void jobs_print(void);
 
-job *jobs_by_id(int id);
-job *jobs_current(void);
-job *jobs_previous(void);
-job *jobs_by_pid(pid_t pid);
+bool jobs_have_stopped(void);
 
-int job_id(const job *j);
+void jobs_hangup_all(void);
+
+job *jobs_find(const char *spec);
+
+// Задание, в котором есть процесс pid.
+job *jobs_find_pid(pid_t pid);
+
+int job_number(const job *j);
 const char *job_text(const job *j);
 job_state job_get_state(const job *j);
 
-int jobs_continue_foreground(job *j);
-int jobs_continue_background(job *j);
+// действия встроенных команд
 
-int jobs_signal(job *j, int sig);
+// fg и bg: продолжить остановленное задание на переднем плане или в фоне. 
+int job_continue(job *j, bool foreground);
 
-int jobs_wait(job *j, pid_t pid);
+// kill: послать сигнал всем процессам задания, -1 и errno при ошибке.
+int job_signal(job *j, int sig);
 
+// wait: дождаться задания и вернуть его код возврата
+int job_wait(job *j);
+
+// wait без аргументов: дождаться всех фоновых заданий.
 void jobs_wait_all(void);
 
-bool jobs_has_stopped(void);
+// disown: убрать задание из таблицы, не трогая процессы.
+void job_disown(job *j);
 
 #endif

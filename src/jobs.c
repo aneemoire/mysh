@@ -1,5 +1,5 @@
 /*
-    jobs.c - таблица заданий, сигналы, терминал
+    jobs.c - управление заданиями и их таблица.
 
     Модель: у задания есть список процессов; 
     состояние задания выводится из состояний процессов (Done - все завершены, Stopped - все живые остановлены, иначе Running). 
@@ -10,111 +10,149 @@
 
 #include <errno.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define TTY_FD STDIN_FILENO 
-#define STATE_WIDTH 24
-#define STATE_TEXT_SIZE 64
-#define EXIT_GENERAL 1
+#include "xalloc.h"
+
+#define TTY_FD STDIN_FILENO // дескриптор терминала, с которым работает интерпретатор
 #define EXIT_SIGNAL_BASE 128 
-#define EXIT_LOST_PROCESS 127
+#define EXIT_CHILD_SETUP_FAILED 126
+#define STATE_COLUMN_WIDTH 24
+#define STATE_TEXT_SIZE 64
 
 typedef struct {
     pid_t pid;
     bool done;
     bool stopped;
     int status;
-} proc;
+} process;
 
 struct job {
-    int id;
+    int number; // уникальный номер задания, который видит пользователь
     pid_t pgid;
-    proc *procs;
-    size_t count;
-    size_t cap;
+    process *procs;
     char *text;
-    job_state state;
-    bool foreground;
-    bool notified;
+    size_t proc_count;
+    bool in_background; // true, если задание запущено в фоне
+    bool notified; // true, если пользователь видел сообщение о завершении или остановке
+    unsigned long touched;
     job *next;
 };
 
-static const int JOB_SIGNALS[] = { SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU };
-#define JOB_SIGNALS_COUNT (sizeof JOB_SIGNALS / sizeof JOB_SIGNALS[0])
+// глобальное состояние
 
-static volatile sig_atomic_t sigchld_pending;
 static job *job_list;
-static int current_id;
-static int previous_id;
+static unsigned long touch_counter;
 static bool job_control;
 static pid_t shell_pgid;
 
-static void on_sigchld(int sig)
-{
-    int saved_errno = errno;
+// Сигналы, которые интерактивный интерпретатор не должен получать сам.
+static const int IGNORED_SIGNALS[] = {SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
+// Сигналы, которым дочерний процесс возвращает обработку по умолчанию.
+static const int CHILD_SIGNALS[] = {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 
+#define COUNT_OF(a) (sizeof(a) / sizeof((a)[0]))
+
+// сигналы
+
+// Пустой обработчик: Ctrl-C не завершает интерпретатор, но и не игнорируется
+static void on_sigint(int sig)
+{
     (void)sig;
-    sigchld_pending = 1;
-    errno = saved_errno;
 }
 
-static int set_handler(int sig, void (*handler)(int), int flags)
+static void set_signal(int sig, void (*handler)(int))
 {
     struct sigaction sa;
 
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = handler;
-    sa.sa_flags = flags;
     sigemptyset(&sa.sa_mask);
-    if (sigaction(sig, &sa, NULL) < 0) {
-        fprintf(stderr, "mysh: sigaction(%d): %s\n", sig, strerror(errno));
-        return -1;
+    if (sigaction(sig, &sa, NULL) < 0)
+        fprintf(stderr, "mysh: sigaction: %s\n", strerror(errno));
+}
+
+void jobs_reset_signals(void)
+{
+    for (size_t i = 0; i < COUNT_OF(CHILD_SIGNALS); i++)
+        set_signal(CHILD_SIGNALS[i], SIG_DFL);
+}
+
+// инициализация
+
+bool jobs_init(bool interactive)
+{
+    pid_t fg;
+
+    shell_pgid = getpgrp();
+    job_control = false;
+    if (!interactive)
+        return false;
+
+    while ((fg = tcgetpgrp(TTY_FD)) != -1 && fg != getpgrp())
+        kill(-getpgrp(), SIGTTIN);
+
+    for (size_t i = 0; i < COUNT_OF(IGNORED_SIGNALS); i++)
+        set_signal(IGNORED_SIGNALS[i], SIG_IGN);
+    set_signal(SIGINT, on_sigint);
+
+    if (setpgid(0, 0) < 0 && errno != EPERM) {
+        fprintf(stderr, "mysh: setpgid: %s\n", strerror(errno));
+        return false;
     }
-    return 0;
+    shell_pgid = getpgrp();
+    if (tcsetpgrp(TTY_FD, shell_pgid) < 0) {
+        fprintf(stderr, "mysh: tcsetpgrp: %s\n", strerror(errno));
+        return false;
+    }
+    job_control = true;
+    return true;
 }
 
-static bool take_sigchld(void)
+static void job_free(job *j)
 {
-    bool was = sigchld_pending != 0;
-
-    sigchld_pending = 0;
-    return was;
+    free(j->procs);
+    free(j->text);
+    free(j);
 }
 
-int jobs_child_signals_default(void)
+void jobs_setup_child(pid_t pgid, bool foreground, bool ignore_interrupts)
 {
-    for (size_t i = 0; i < JOB_SIGNALS_COUNT; i++)
-        if (set_handler(JOB_SIGNALS[i], SIG_DFL, 0) < 0)
-            return -1;
-    return 0;
+    if (job_control) {
+        if (setpgid(0, pgid) < 0) {
+            fprintf(stderr, "mysh: setpgid: %s\n", strerror(errno));
+            _exit(EXIT_CHILD_SETUP_FAILED);
+        }
+        if (foreground && tcsetpgrp(TTY_FD, getpgrp()) < 0) {
+            fprintf(stderr, "mysh: tcsetpgrp: %s\n", strerror(errno));
+            _exit(EXIT_CHILD_SETUP_FAILED);
+        }
+    }
+    jobs_reset_signals();
+    if (ignore_interrupts) {
+        set_signal(SIGINT, SIG_IGN);
+        set_signal(SIGQUIT, SIG_IGN);
+    }
+
+    while (job_list != NULL) {
+        job *next = job_list->next;
+        job_free(job_list);
+        job_list = next;
+    }
+    job_control = false;
 }
 
-int jobs_child_signals_ignore_keys(void)
-{
-    if (set_handler(SIGINT, SIG_IGN, 0) < 0 || set_handler(SIGQUIT, SIG_IGN, 0) < 0)
-        return -1;
-    return 0;
-}
+// состояние заданий
 
-static int proc_code(const proc *p)
-{
-    if (WIFEXITED(p->status))
-        return WEXITSTATUS(p->status);
-    if (WIFSIGNALED(p->status))
-        return EXIT_SIGNAL_BASE + WTERMSIG(p->status);
-    if (WIFSTOPPED(p->status))
-        return EXIT_SIGNAL_BASE + WSTOPSIG(p->status);
-    return EXIT_GENERAL;
-}
-
-static void update_state(job *j)
+job_state job_get_state(const job *j)
 {
     size_t alive = 0, stopped = 0;
 
-    for (size_t i = 0; i < j->count; i++) {
+    for (size_t i = 0; i < j->proc_count; i++) {
         if (!j->procs[i].done) {
             alive++;
             if (j->procs[i].stopped)
@@ -122,26 +160,158 @@ static void update_state(job *j)
         }
     }
     if (alive == 0)
-        j->state = JOB_DONE;
-    else if (stopped == alive)
-        j->state = JOB_STOPPED;
-    else
-        j->state = JOB_RUNNING;
+        return JOB_DONE;
+    return stopped == alive ? JOB_STOPPED : JOB_RUNNING;
 }
 
-static int stop_signal(const job *j)
+// Код возврата по статусу waitpid.
+static int status_to_code(int status)
 {
-    for (size_t i = 0; i < j->count; i++)
-        if (j->procs[i].stopped && !j->procs[i].done)
-            return WSTOPSIG(j->procs[i].status);
-    return SIGTSTP;
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    if (WIFSIGNALED(status))
+        return EXIT_SIGNAL_BASE + WTERMSIG(status);
+    if (WIFSTOPPED(status))
+        return EXIT_SIGNAL_BASE + WSTOPSIG(status);
+    return EXIT_FAILURE;
 }
 
-static void apply_status(pid_t pid, int status)
+// Код возврата задания - код последнего процесса конвейера.
+static int job_exit_code(const job *j)
+{
+    if (j->proc_count == 0)
+        return EXIT_FAILURE;
+    return status_to_code(j->procs[j->proc_count - 1].status);
+}
+
+// Код возврата остановленного задания: 128 + номер сигнала остановки.
+static int stopped_code(const job *j)
+{
+    for (size_t i = 0; i < j->proc_count; i++)
+        if (j->procs[i].stopped)
+            return status_to_code(j->procs[i].status);
+    return EXIT_SIGNAL_BASE + SIGTSTP;
+}
+
+// таблица
+
+job *job_create(char *text)
+{
+    job *j = xcalloc(1, sizeof *j);
+    job **link = &job_list;
+    int number = 1;
+
+    // Ищем наименьший свободный номер: номера завершённых переиспользуются.
+    while (*link != NULL && (*link)->number == number) {
+        link = &(*link)->next;
+        number++;
+    }
+    j->number = number;
+    j->text = text;
+    j->next = *link;
+    *link = j;
+    return j;
+}
+
+static void job_remove(job *j)
+{
+    job **link = &job_list;
+
+    while (*link != j)
+        link = &(*link)->next;
+    *link = j->next;
+    job_free(j);
+}
+
+void job_add_process(job *j, pid_t pid)
+{
+    j->procs = xrealloc(j->procs, (j->proc_count + 1) * sizeof *j->procs);
+    j->procs[j->proc_count++] = (process){.pid = pid};
+
+    if (job_control) {
+        if (j->pgid == 0)
+            j->pgid = pid;
+        if (setpgid(pid, j->pgid) < 0 && errno != EACCES && errno != ESRCH)
+            fprintf(stderr, "mysh: setpgid: %s\n", strerror(errno));
+    }
+}
+
+pid_t job_pgid(const job *j)
+{
+    return j->pgid;
+}
+
+int job_number(const job *j)
+{
+    return j->number;
+}
+
+const char *job_text(const job *j)
+{
+    return j->text;
+}
+
+static void touch(job *j)
+{
+    j->touched = ++touch_counter;
+}
+
+static job *latest_background(const job *exclude)
+{
+    job *best = NULL;
+
+    for (job *j = job_list; j != NULL; j = j->next)
+        if (j->in_background && j != exclude && (best == NULL || j->touched > best->touched))
+            best = j;
+    return best;
+}
+
+static job *current_job(void)
+{
+    return latest_background(NULL);
+}
+
+static job *previous_job(void)
+{
+    job *current = current_job();
+    return current == NULL ? NULL : latest_background(current);
+}
+
+job *jobs_find(const char *spec)
+{
+    if (spec == NULL || strcmp(spec, "%") == 0 || strcmp(spec, "%%") == 0 ||
+        strcmp(spec, "%+") == 0)
+        return current_job();
+    if (strcmp(spec, "%-") == 0)
+        return previous_job();
+    if (spec[0] != '%')
+        return NULL;
+
+    char *end;
+    long number = strtol(spec + 1, &end, 10);
+    if (end == spec + 1 || *end != '\0')
+        return NULL;
+    for (job *j = job_list; j != NULL; j = j->next)
+        if (j->in_background && j->number == number)
+            return j;
+    return NULL;
+}
+
+job *jobs_find_pid(pid_t pid)
+{
+    for (job *j = job_list; j != NULL; j = j->next)
+        for (size_t i = 0; i < j->proc_count; i++)
+            if (j->in_background && j->procs[i].pid == pid)
+                return j;
+    return NULL;
+}
+// сбор статусов 
+
+static void record_status(pid_t pid, int status)
 {
     for (job *j = job_list; j != NULL; j = j->next) {
-        for (size_t i = 0; i < j->count; i++) {
-            proc *p = &j->procs[i];
+        for (size_t i = 0; i < j->proc_count; i++) {
+            process *p = &j->procs[i];
 
             if (p->pid != pid)
                 continue;
@@ -150,507 +320,254 @@ static void apply_status(pid_t pid, int status)
                 p->status = status;
             } else if (WIFCONTINUED(status)) {
                 p->stopped = false;
-                j->notified = false;
             } else {
                 p->done = true;
                 p->stopped = false;
                 p->status = status;
             }
-            update_state(j);
             return;
         }
     }
 }
 
-static int wait_any(bool block, pid_t *pid, int *status)
+// Один вызов waitpid(-1). Возвращает true, если статус получен.
+static bool collect_one(bool block)
 {
     int flags = WUNTRACED | WCONTINUED | (block ? 0 : WNOHANG);
-
-    for (;;) {
-        *pid = waitpid(-1, status, flags);
-        if (*pid > 0)
-            return 1;
-        if (*pid == 0)
-            return 0;
-        if (errno == EINTR)
-            continue;
-        if (errno != ECHILD)
-            fprintf(stderr, "mysh: waitpid: %s\n", strerror(errno));
-        return -1;
-    }
-}
-
-static bool reap_blocking(void)
-{
-    pid_t pid;
     int status;
+    pid_t pid;
 
-    if (wait_any(true, &pid, &status) != 1)
-        return false;
-    apply_status(pid, status);
-    return true;
-}
+    do
+        pid = waitpid(-1, &status, flags);
+    while (pid < 0 && errno == EINTR);
 
-static void force_done(job *j)
-{
-    for (size_t i = 0; i < j->count; i++) {
-        if (!j->procs[i].done) {
-            j->procs[i].done = true;
-            j->procs[i].stopped = false;
-            j->procs[i].status = EXIT_LOST_PROCESS << 8;
-        }
+    if (pid > 0) {
+        record_status(pid, status);
+        return true;
     }
-    update_state(j);
+    if (pid < 0 && errno != ECHILD)
+        fprintf(stderr, "mysh: waitpid: %s\n", strerror(errno));
+    return false;
 }
 
+void jobs_update(void)
+{
+    while (collect_one(false))
+        ;
+}
+
+// Ждёт, пока задание не перестанет быть Running.
 static void wait_while_running(job *j)
 {
-    while (j->count > 0 && j->state == JOB_RUNNING) {
-        if (!reap_blocking()) {
-            force_done(j);
-            break;
+    while (job_get_state(j) == JOB_RUNNING) {
+        if (!collect_one(true)) {
+            // Ждать больше некого: считаем процессы завершёнными.
+            for (size_t i = 0; i < j->proc_count; i++)
+                j->procs[i].done = true;
         }
     }
 }
 
-static job *pick_other(int exclude)
-{
-    job *best = NULL;
-
-    for (job *j = job_list; j != NULL; j = j->next)
-        if (!j->foreground && j->id != exclude)
-            best = j;
-    return best;
-}
-
-static void set_current(const job *j)
-{
-    if (current_id == j->id)
-        return;
-    previous_id = current_id;
-    current_id = j->id;
-}
-
-static void remove_job(job *j)
-{
-    job **pp = &job_list;
-    const job *other;
-
-    while (*pp != j)
-        pp = &(*pp)->next;
-    *pp = j->next;
-
-    if (current_id == j->id)
-        current_id = previous_id == j->id ? 0 : previous_id;
-    if (previous_id == j->id || previous_id == current_id)
-        previous_id = 0;
-    if (current_id == 0 && (other = pick_other(0)) != NULL)
-        current_id = other->id;
-    if (previous_id == 0 && (other = pick_other(current_id)) != NULL)
-        previous_id = other->id;
-
-    free(j->procs);
-    free(j->text);
-    free(j);
-}
-
-int jobs_init(bool want_job_control)
-{
-    job_control = want_job_control;
-    if (set_handler(SIGCHLD, on_sigchld, SA_RESTART) < 0) {
-        job_control = false;
-        return -1;
-    }
-    if (!job_control)
-        return 0;
-    for (size_t i = 0; i < JOB_SIGNALS_COUNT; i++) {
-        if (set_handler(JOB_SIGNALS[i], SIG_IGN, 0) < 0) {
-            job_control = false;
-            return -1;
-        }
-    }
-    shell_pgid = getpid();
-    if (setpgid(0, shell_pgid) < 0 && errno != EPERM) {
-        fprintf(stderr, "mysh: setpgid: %s\n", strerror(errno));
-        job_control = false;
-        return -1;
-    }
-    shell_pgid = getpgrp();
-    if (tcsetpgrp(TTY_FD, shell_pgid) < 0) {
-        fprintf(stderr, "mysh: tcsetpgrp: %s\n", strerror(errno));
-        job_control = false;
-        return -1;
-    }
-    return 0;
-}
-
-void jobs_reset_after_fork(void)
-{
-    job *next;
-
-    for (job *j = job_list; j != NULL; j = next) {
-        next = j->next;
-        free(j->procs);
-        free(j->text);
-        free(j);
-    }
-    job_list = NULL;
-    current_id = previous_id = 0;
-    job_control = false;
-}
-
-job *jobs_create(char *text)
-{
-    job *j = calloc(1, sizeof *j);
-    job **pp = &job_list;
-    int id = 1;
-
-    if (j == NULL) {
-        free(text);
-        return NULL;
-    }
-    while (*pp != NULL && (*pp)->id == id) {
-        id++;
-        pp = &(*pp)->next;
-    }
-    j->id = id;
-    j->text = text;
-    j->state = JOB_RUNNING;
-    j->foreground = true;
-    j->next = *pp;
-    *pp = j;
-    return j;
-}
-
-bool jobs_reserve(job *j, size_t count)
-{
-    proc *p = realloc(j->procs, count * sizeof *p);
-
-    if (p == NULL)
-        return false;
-    j->procs = p;
-    j->cap = count;
-    return true;
-}
-
-void jobs_add_proc(job *j, pid_t pid)
-{
-    j->procs[j->count++] = (proc){ .pid = pid };
-    update_state(j);
-}
-
-void jobs_set_pgid(job *j, pid_t pgid)
-{
-    j->pgid = pgid;
-}
-
-void jobs_abort(job *j)
-{
-    for (size_t i = 0; i < j->count; i++)
-        if (!j->procs[i].done && kill(j->procs[i].pid, SIGKILL) < 0 && errno != ESRCH)
-            fprintf(stderr, "mysh: kill: %s\n", strerror(errno));
-    wait_while_running(j);
-    remove_job(j);
-}
-
+// вывод
 
 static void describe_state(const job *j, char *buf, size_t size)
 {
-    const proc *last = &j->procs[j->count - 1];
+    int last = j->proc_count > 0 ? j->procs[j->proc_count - 1].status : 0;
 
-    switch (j->state) {
+    switch (job_get_state(j)) {
     case JOB_RUNNING:
         snprintf(buf, size, "Running");
-        return;
+        break;
     case JOB_STOPPED:
         snprintf(buf, size, "Stopped");
-        return;
+        break;
     case JOB_DONE:
+        if (WIFSIGNALED(last))
+            snprintf(buf, size, "%s", strsignal(WTERMSIG(last)));
+        else if (WEXITSTATUS(last) != 0)
+            snprintf(buf, size, "Exit %d", WEXITSTATUS(last));
+        else
+            snprintf(buf, size, "Done");
         break;
     }
-    if (WIFSIGNALED(last->status))
-        snprintf(buf, size, "%s", strsignal(WTERMSIG(last->status)));
-    else if (WEXITSTATUS(last->status) != 0)
-        snprintf(buf, size, "Exit %d", WEXITSTATUS(last->status));
-    else
-        snprintf(buf, size, "Done");
 }
 
-static void print_line(FILE *out, const job *j)
+static char job_marker(const job *j)
 {
-    char mark = j->id == current_id ? '+' : j->id == previous_id ? '-' : ' ';
+    if (j == current_job())
+        return '+';
+    if (j == previous_job())
+        return '-';
+    return ' ';
+}
+
+static void print_job_line(FILE *out, const job *j)
+{
     char state[STATE_TEXT_SIZE];
 
     describe_state(j, state, sizeof state);
-    fprintf(out, "[%d]%c  %-*s%s%s\n", j->id, mark, STATE_WIDTH, state, j->text,
-            j->state == JOB_RUNNING ? " &" : "");
+    fprintf(out, "[%d]%c  %-*s%s%s\n", j->number, job_marker(j), STATE_COLUMN_WIDTH, state, j->text,
+            job_get_state(j) == JOB_RUNNING ? " &" : "");
 }
 
-void jobs_print_all(FILE *out)
+void jobs_print(void)
 {
-    job *next;
-
-    jobs_reap();
-    for (job *j = job_list; j != NULL; j = next) {
+    jobs_update();
+    for (job *j = job_list, *next; j != NULL; j = next) {
         next = j->next;
-        if (j->foreground)
+        if (!j->in_background)
             continue;
-        print_line(out, j);
-        if (j->state == JOB_DONE)
-            remove_job(j);
+        print_job_line(stdout, j);
+        if (job_get_state(j) == JOB_DONE && job_control)
+            job_remove(j);
+        else
+            j->notified = true;
     }
 }
 
 void jobs_notify(void)
 {
-    job *next;
-
-    jobs_reap();
-    for (job *j = job_list; j != NULL; j = next) {
+    jobs_update();
+    for (job *j = job_list, *next; j != NULL; j = next) {
         next = j->next;
-        if (j->foreground)
+        if (!j->in_background)
             continue;
-        if (j->state == JOB_DONE) {
-            print_line(stderr, j);
-            remove_job(j);
-        } else if (j->state == JOB_STOPPED && !j->notified) {
-            print_line(stderr, j);
+        job_state state = job_get_state(j);
+        if (state == JOB_DONE) {
+            print_job_line(stderr, j);
+            job_remove(j);
+        } else if (state == JOB_STOPPED && !j->notified) {
+            print_job_line(stderr, j);
             j->notified = true;
         }
     }
 }
 
-void jobs_reap(void)
+bool jobs_have_stopped(void)
 {
-    pid_t pid;
-    int status;
-
-    if (!take_sigchld())
-        return;
-    while (wait_any(false, &pid, &status) == 1)
-        apply_status(pid, status);
+    for (job *j = job_list; j != NULL; j = j->next)
+        if (j->in_background && job_get_state(j) == JOB_STOPPED)
+            return true;
+    return false;
 }
 
-static void tty_give(pid_t pgid)
+// передний план и фон
+
+static void give_terminal(pid_t pgid)
 {
     if (tcsetpgrp(TTY_FD, pgid) < 0)
         fprintf(stderr, "mysh: tcsetpgrp: %s\n", strerror(errno));
 }
 
-static void purge_done_background(void)
+int job_run_foreground(job *j)
 {
-    job *next;
+    bool use_tty = job_control && j->pgid > 0;
 
-    for (job *j = job_list; j != NULL; j = next) {
-        next = j->next;
-        if (!j->foreground && j->state == JOB_DONE)
-            remove_job(j);
-    }
-}
-
-int jobs_run_foreground(job *j)
-{
-    bool tty = job_control && j->pgid > 0;
-    const proc *last;
-    int rc;
-
-    if (j->count == 0) {
-        remove_job(j);
-        return EXIT_GENERAL;
-    }
-    j->foreground = true;
-    if (tty)
-        tty_give(j->pgid);
+    j->in_background = false;
+    if (use_tty)
+        give_terminal(j->pgid);
     wait_while_running(j);
-    if (tty)
-        tty_give(shell_pgid);
+    if (use_tty)
+        give_terminal(shell_pgid);
 
-    if (j->state == JOB_STOPPED) {
-        j->foreground = false;
+    if (job_get_state(j) == JOB_STOPPED) {
+        // Ctrl-Z: задание уходит в таблицу как остановленное.
+        j->in_background = true;
         j->notified = true;
-        set_current(j);
-        rc = EXIT_SIGNAL_BASE + stop_signal(j);
+        touch(j);
         if (job_control) {
             fputc('\n', stderr);
-            print_line(stderr, j);
+            print_job_line(stderr, j);
         }
-        return rc;
+        return stopped_code(j);
     }
-    last = &j->procs[j->count - 1];
-    rc = proc_code(last);
-    if (job_control && WIFSIGNALED(last->status) && WTERMSIG(last->status) == SIGINT)
-        fputc('\n', stderr);
-    remove_job(j);
-    if (!job_control)
-        purge_done_background();
-    return rc;
+
+    int code = job_exit_code(j);
+    if (job_control && code == EXIT_SIGNAL_BASE + SIGINT)
+        fputc('\n', stderr); 
+    job_remove(j);
+    return code;
 }
 
-void jobs_background(job *j, bool announce)
+void job_run_background(job *j)
 {
-    j->foreground = false;
-    set_current(j);
-    if (announce && j->count > 0)
-        fprintf(stderr, "[%d] %d\n", j->id, (int)j->procs[j->count - 1].pid);
+    j->in_background = true;
+    touch(j);
+    if (job_control && j->proc_count > 0)
+        fprintf(stderr, "[%d] %d\n", j->number, (int)j->procs[j->proc_count - 1].pid);
 }
 
-job *jobs_by_id(int id)
+void job_abort(job *j)
 {
-    for (job *j = job_list; j != NULL; j = j->next)
-        if (j->id == id && !j->foreground)
-            return j;
-    return NULL;
+    for (size_t i = 0; i < j->proc_count; i++)
+        if (kill(j->procs[i].pid, SIGKILL) < 0 && errno != ESRCH)
+            fprintf(stderr, "mysh: kill: %s\n", strerror(errno));
+    wait_while_running(j);
+    job_remove(j);
 }
 
-job *jobs_current(void)
+// встроенные команды
+
+int job_signal(job *j, int sig)
 {
-    return jobs_by_id(current_id);
+    if (j->pgid > 0)
+        return kill(-j->pgid, sig);
+
+    int result = 0;
+    for (size_t i = 0; i < j->proc_count; i++)
+        if (!j->procs[i].done && kill(j->procs[i].pid, sig) < 0)
+            result = -1;
+    return result;
 }
 
-job *jobs_previous(void)
+int job_continue(job *j, bool foreground)
 {
-    return jobs_by_id(previous_id);
-}
-
-job *jobs_by_pid(pid_t pid)
-{
-    for (job *j = job_list; j != NULL; j = j->next)
-        for (size_t i = 0; i < j->count; i++)
-            if (j->procs[i].pid == pid && !j->foreground)
-                return j;
-    return NULL;
-}
-
-int job_id(const job *j)
-{
-    return j->id;
-}
-
-const char *job_text(const job *j)
-{
-    return j->text;
-}
-
-job_state job_get_state(const job *j)
-{
-    return j->state;
-}
-
-int jobs_signal(job *j, int sig)
-{
-    int rc = 0, saved = 0;
-    bool wake = j->state == JOB_STOPPED && (sig == SIGTERM || sig == SIGHUP);
-
-    for (int pass = 0; pass < (wake ? 2 : 1); pass++) {
-        int s = pass == 0 ? sig : SIGCONT;
-
-        if (j->pgid > 0) {
-            if (kill(-j->pgid, s) < 0 && rc == 0) {
-                rc = -1;
-                saved = errno;
-            }
-            continue;
-        }
-        for (size_t i = 0; i < j->count; i++) {
-            if (j->procs[i].done)
-                continue;
-            if (kill(j->procs[i].pid, s) < 0 && errno != ESRCH && rc == 0) {
-                rc = -1;
-                saved = errno;
-            }
-        }
-    }
-    errno = saved;
-    return rc;
-}
-
-static int resume(job *j)
-{
-    for (size_t i = 0; i < j->count; i++)
+    for (size_t i = 0; i < j->proc_count; i++)
         j->procs[i].stopped = false;
-    update_state(j);
     j->notified = false;
-    if (jobs_signal(j, SIGCONT) < 0 && errno != ESRCH) {
+    if (job_signal(j, SIGCONT) < 0 && errno != ESRCH)
         fprintf(stderr, "mysh: kill: %s\n", strerror(errno));
-        return -1;
-    }
+
+    if (foreground)
+        return job_run_foreground(j);
+    touch(j);
+    printf("[%d]%c %s &\n", j->number, job_marker(j), j->text);
     return 0;
 }
 
-int jobs_continue_foreground(job *j)
+int job_wait(job *j)
 {
-    if (resume(j) < 0)
-        return EXIT_GENERAL;
-    return jobs_run_foreground(j);
-}
+    wait_while_running(j);
+    if (job_get_state(j) == JOB_STOPPED)
+        return stopped_code(j);
 
-int jobs_continue_background(job *j)
-{
-    if (resume(j) < 0)
-        return EXIT_GENERAL;
-    j->foreground = false;
-    set_current(j);
-    printf("[%d]%c %s &\n", j->id, j->id == current_id ? '+' : j->id == previous_id ? '-' : ' ', j->text);
-    return 0;
-}
-
-int jobs_wait(job *j, pid_t pid)
-{
-    proc *target = &j->procs[j->count - 1];
-    int rc;
-
-    if (pid != 0) {
-        target = NULL;
-        for (size_t i = 0; i < j->count; i++)
-            if (j->procs[i].pid == pid)
-                target = &j->procs[i];
-        if (target == NULL)
-            return EXIT_LOST_PROCESS;
-    }
-    while (!target->done && j->state != JOB_STOPPED) {
-        if (!reap_blocking()) {
-            force_done(j);
-            break;
-        }
-    }
-    rc = target->done ? proc_code(target) : EXIT_SIGNAL_BASE + stop_signal(j);
-    if (j->state == JOB_DONE)
-        remove_job(j);
-    if (!job_control)
-        purge_done_background();
-    return rc;
+    int code = job_exit_code(j);
+    job_remove(j);
+    return code;
 }
 
 void jobs_wait_all(void)
 {
-    job *next;
-
-    for (;;) {
-        bool pending = false;
-
-        for (job *j = job_list; j != NULL; j = j->next)
-            if (!j->foreground && j->state == JOB_RUNNING)
-                pending = true;
-        if (!pending)
-            break;
-        if (!reap_blocking()) {
-            for (job *j = job_list; j != NULL; j = j->next)
-                if (!j->foreground && j->state == JOB_RUNNING)
-                    force_done(j);
-            break;
-        }
-    }
-    for (job *j = job_list; j != NULL; j = next) {
+    for (job *j = job_list, *next; j != NULL; j = next) {
         next = j->next;
-        if (!j->foreground && j->state == JOB_DONE)
-            remove_job(j);
+        if (j->in_background && job_get_state(j) != JOB_STOPPED)
+            job_wait(j);
     }
 }
 
-bool jobs_has_stopped(void)
+void job_disown(job *j)
 {
-    for (job *j = job_list; j != NULL; j = j->next)
-        if (!j->foreground && j->state == JOB_STOPPED)
-            return true;
-    return false;
+    job_remove(j);
+}
+
+void jobs_hangup_all(void)
+{
+    for (job *j = job_list; j != NULL; j = j->next) {
+        if (!j->in_background)
+            continue;
+        bool stopped = job_get_state(j) == JOB_STOPPED;
+        job_signal(j, SIGHUP);
+        if (stopped)
+            job_signal(j, SIGCONT);
+    }
 }
