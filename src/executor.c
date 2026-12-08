@@ -1,15 +1,23 @@
 /*
     executor.c — выполнение дерева команд
 
-    Любая внешняя команда, подоболочка, фоновый список и встроенная команда внутри конвейера выполняются в дочернем процессе; 
-    процессы одного конвейера образуют задание (модуль jobs). 
-    Встроенная команда, стоящая одна на переднем плане, выполняется в самом интерпретаторе:
-    иначе cd, exit и подобные команды не могли бы менять его состояние.
+    Обход дерева сверху вниз:
+
+    exec_list - элементы по очереди; элемент с & уходит в фон
+    run_and_or - конвейеры с учётом && и ||
+    run_pipeline - одиночная встроенная команда выполняется прямо в интерпретаторе, всё остальное - как задание
+    launch_job - fork на каждую команду конвейера, каналы между ними
+    run_child - код дочернего процесса: каналы, перенаправления, затем exec, встроенная команда или подоболочка
+
+    Фоновый элемент из нескольких конвейеров (a && b &) выполняется как подоболочка (a && b) & - одним процессом и одним заданием.
 */
 #include "executor.h"
 #include "redirect.h"
 #include "jobs.h"
+#include "builtins.h"
+#include "xalloc.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -18,184 +26,121 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define EXIT_GENERAL      1   // ошибка самого интерпретатора (fork, нехватка памяти)
-#define EXIT_CANNOT_EXEC  126 // команда найдена, но не может быть выполнена 
-#define EXIT_NOT_FOUND    127 // команда не найдена
+#define EXIT_REDIRECT_FAILED 1   // не удалось открыть файл перенаправления 
+#define EXIT_CANNOT_EXECUTE 126 // команда найдена, но не может быть выполнена 
+#define EXIT_NOT_FOUND 127 // команда не найдена
 
+// Дескрипторы, которые дочерний процесс ставит на место stdin и stdout.
 typedef struct {
-    int in_fd;
-    int out_fd;
-    int unused_fd;
-    bool use_pgroups;
-    pid_t pgid; 
-    bool take_terminal; 
-    bool ignore_keys; 
-} spawn_opts;
+    int in; 
+    int out; 
+    int unused;
+} child_io;
 
-typedef struct {
-    const command *cmd;
-    const and_or *ao;
-} work;
-
-static int exec_and_or(const and_or *ao, exec_ctx *ctx);
-
-static void exec_failed(const char *name)
+static void close_fd(int fd)
 {
-    int err = errno;
-    struct stat sb;
-    const char *msg;
-
-    if (err == ENOENT && strchr(name, '/') == NULL)
-        msg = "command not found";
-    else if (err == EACCES && stat(name, &sb) == 0 && S_ISDIR(sb.st_mode))
-        msg = "Is a directory";
-    else
-        msg = strerror(err);
-    fprintf(stderr, "mysh: %s: %s\n", name, msg);
-    _exit(err == ENOENT ? EXIT_NOT_FOUND : EXIT_CANNOT_EXEC);
-}
-
-static void child_fail(const char *what)
-{
-    fprintf(stderr, "mysh: %s: %s\n", what, strerror(errno));
-    _exit(EXIT_GENERAL);
-}
-
-static int close_checked(int fd)
-{
-    if (fd >= 0 && close(fd) < 0) {
+    if (fd >= 0 && close(fd) < 0)
         fprintf(stderr, "mysh: close: %s\n", strerror(errno));
-        return -1;
-    }
-    return 0;
 }
 
-static int move_fd(int from, int to)
-{
-    int r;
+// argv для exec: указатели на тексты слов и NULL в конце.
 
-    if (from == to)
-        return 0;
-    do
-        r = dup2(from, to);
-    while (r < 0 && errno == EINTR);
-    if (r < 0)
-        return -1;
-    return close(from);
-}
-static char **build_argv(const simple_command *s)
+static char **build_argv(const command *c)
 {
-    char **argv = malloc((s->argv_count + 1) * sizeof *argv);
+    char **argv = xmalloc((c->word_count + 1) * sizeof *argv);
 
-    if (argv == NULL) {
-        fprintf(stderr, "mysh: out of memory\n");
-        return NULL;
-    }
-    memcpy(argv, s->argv, s->argv_count * sizeof *argv);
-    argv[s->argv_count] = NULL;
+    for (size_t i = 0; i < c->word_count; i++)
+        argv[i] = c->words[i].text;
+    argv[c->word_count] = NULL;
     return argv;
 }
 
-static void finish_child(exec_ctx *ctx, int rc)
+static bool is_builtin_command(const command *c)
 {
-    if (ctx->exit_requested)
-        rc = ctx->exit_code;
-    if (fflush(NULL) != 0 && rc == 0)
-        rc = EXIT_GENERAL;
-    _exit(rc);
+    return c->kind == CMD_SIMPLE && builtin_exists(c->words[0].text);
 }
 
-static void child_setup_pipes(const spawn_opts *o)
+// дочерний процесс
+
+[[noreturn]] static void child_fail(const char *what)
 {
-    if ((o->in_fd >= 0 && move_fd(o->in_fd, STDIN_FILENO) < 0) ||
-        (o->out_fd >= 0 && move_fd(o->out_fd, STDOUT_FILENO) < 0))
+    fprintf(stderr, "mysh: %s: %s\n", what, strerror(errno));
+    _exit(EXIT_CANNOT_EXECUTE);
+}
+
+// Завершает дочерний процесс, в котором выполнялся код интерпретатора (встроенная команда или подоболочка)
+[[noreturn]] static void child_exit(int code, const shell_state *sh)
+{
+    if (sh->exit_requested)
+        code = sh->exit_code;
+    if (fflush(stdout) != 0 && code == 0)
+        code = EXIT_FAILURE;
+    _exit(code);
+}
+
+// exec не удался: сообщение и код 127 или 126 
+[[noreturn]] static void exec_failed(const char *name)
+{
+    int err = errno;
+    struct stat st;
+
+    if (err == ENOENT && strchr(name, '/') == NULL)
+        fprintf(stderr, "mysh: %s: command not found\n", name);
+    else if (err == EACCES && stat(name, &st) == 0 && S_ISDIR(st.st_mode))
+        fprintf(stderr, "mysh: %s: Is a directory\n", name);
+    else
+        fprintf(stderr, "mysh: %s: %s\n", name, strerror(err));
+    _exit(err == ENOENT ? EXIT_NOT_FOUND : EXIT_CANNOT_EXECUTE);
+}
+
+// Ставит from на место to и закрывает from
+static void move_fd(int from, int to)
+{
+    if (from < 0 || from == to)
+        return;
+    if (dup2(from, to) < 0)
         child_fail("dup2");
-    if (o->unused_fd > STDERR_FILENO && close_checked(o->unused_fd) < 0)
-        _exit(EXIT_GENERAL);
+    if (close(from) < 0)
+        child_fail("close");
 }
 
-static void child_run(const work *w, char *const *argv, exec_ctx *ctx, const spawn_opts *o)
+[[noreturn]] static void run_child(const command *c, child_io io, pid_t pgid, bool background, shell_state *sh)
 {
-    const command *c = w->cmd;
-    const redirection *redirs = NULL;
-    size_t redirs_count = 0;
+    jobs_setup_child(pgid, !background, background && !sh->job_control);
+    sh->job_control = false;
+    sh->interactive = false;
 
-    if (o->use_pgroups) {
-        if (setpgid(0, o->pgid) < 0)
-            child_fail("setpgid");
-        if (o->take_terminal && tcsetpgrp(STDIN_FILENO, getpgrp()) < 0)
-            child_fail("tcsetpgrp");
-    }
-    if (jobs_child_signals_default() < 0 || (o->ignore_keys && jobs_child_signals_ignore_keys() < 0))
-        _exit(EXIT_GENERAL);
-    child_setup_pipes(o);
-    ctx->job_control = false; 
+    move_fd(io.in, STDIN_FILENO);
+    move_fd(io.out, STDOUT_FILENO);
+    if (io.unused >= 0 && close(io.unused) < 0)
+        child_fail("close");
 
-    if (w->ao != NULL) {
-        jobs_reset_after_fork();
-        finish_child(ctx, exec_and_or(w->ao, ctx));
-    }
-    if (c->type == CMD_SIMPLE) {
-        redirs = c->as.simple.redirs;
-        redirs_count = c->as.simple.redirs_count;
-    } else {
-        redirs = c->as.subshell.redirs;
-        redirs_count = c->as.subshell.redirs_count;
-    }
-    if (redir_apply(redirs, redirs_count) < 0)
-        _exit(EXIT_GENERAL);
+    if (!redirect_apply(c->redirs, c->redir_count))
+        _exit(EXIT_REDIRECT_FAILED);
+    if (c->pipe_stderr && dup2(STDOUT_FILENO, STDERR_FILENO) < 0)
+        child_fail("dup2");
 
-    if (c->type == CMD_SUBSHELL) {
-        jobs_reset_after_fork();
-        finish_child(ctx, exec_list(c->as.subshell.body, ctx));
-    }
+    if (c->kind == CMD_SUBSHELL)
+        child_exit(exec_list(c->body, sh), sh);
+
+    assert(c->word_count > 0);
+    char **argv = build_argv(c);
     const char *name = argv[0];
-
     if (builtin_exists(name)) {
-        int rc = builtin_run(&c->as.simple, ctx);
-
-        free((void *)argv);
-        finish_child(ctx, rc);
+        int code = builtin_run(argv, sh);
+        free(argv);
+        child_exit(code, sh);
     }
     execvp(name, argv);
-    free((void *)argv);
+    free(argv);
     exec_failed(name);
 }
 
-static void parent_setpgid(pid_t pid, pid_t pgid)
-{
-    if (setpgid(pid, pgid) < 0 && errno != EACCES && errno != ESRCH)
-        fprintf(stderr, "mysh: setpgid: %s\n", strerror(errno));
-}
-
-static pid_t spawn(const work *w, exec_ctx *ctx, const spawn_opts *o)
-{
-    char **argv = NULL;
-    pid_t pid;
-
-    if (w->cmd != NULL && w->cmd->type == CMD_SIMPLE) {
-        argv = build_argv(&w->cmd->as.simple);
-        if (argv == NULL)
-            return -1;
-    }
-    pid = fork();
-    if (pid < 0) {
-        fprintf(stderr, "mysh: fork: %s\n", strerror(errno));
-        free(argv);
-        return -1;
-    }
-    if (pid == 0)
-        child_run(w, argv, ctx, o);
-    free(argv);
-    if (o->use_pgroups)
-        parent_setpgid(pid, o->pgid != 0 ? o->pgid : pid);
-    return pid;
-}
+// задания
 
 static int open_dev_null(void)
 {
     int fd;
-
     do
         fd = open("/dev/null", O_RDONLY);
     while (fd < 0 && errno == EINTR);
@@ -203,143 +148,123 @@ static int open_dev_null(void)
         fprintf(stderr, "mysh: /dev/null: %s\n", strerror(errno));
     return fd;
 }
-
-static int launch(const pipeline *pl, const and_or *ao, exec_ctx *ctx, bool background)
+// Запускает конвейер как задание: по процессу на команду, между соседними командами - канал, text - текст для таблицы заданий.
+static int launch_job(const pipeline *pl, char *text, bool background, shell_state *sh)
 {
-    const size_t count = ao != NULL ? 1 : pl->count;
-    const bool jc = ctx->job_control;
-    char *text = ao != NULL ? ast_and_or_text(ao) : ast_pipeline_text(pl);
-    int prev_read = -1;
-    pid_t pgid = 0;
-    bool ok = true;
-    size_t started = 0;
-    job *j;
+    job *j = job_create(text);
+    int prev_read = -1; // читающий конец канала от предыдущей команды
 
-    j = text != NULL ? jobs_create(text) : NULL;
-    if (j == NULL || !jobs_reserve(j, count)) {
-        fprintf(stderr, "mysh: out of memory\n");
-        if (j != NULL)
-            jobs_abort(j);
-        return EXIT_GENERAL;
-    }
-    if (background && !jc && (prev_read = open_dev_null()) < 0) {
-        jobs_abort(j);
-        return EXIT_GENERAL;
-    }
+    if (background && !sh->job_control)
+        prev_read = open_dev_null();
+
     fflush(NULL);
 
-    for (size_t i = 0; i < count; i++) {
-        int fds[2] = { -1, -1 };
-        work w = ao != NULL ? (work){ .ao = ao } : (work){ .cmd = &pl->commands[i] };
-        spawn_opts o;
-        pid_t pid;
+    for (size_t i = 0; i < pl->count; i++) {
+        int pipe_fds[2] = {-1, -1};
+        bool last = i + 1 == pl->count;
 
-        if (i + 1 < count && pipe(fds) < 0) {
+        if (!last && pipe(pipe_fds) < 0) {
             fprintf(stderr, "mysh: pipe: %s\n", strerror(errno));
-            ok = false;
-            break;
+            close_fd(prev_read);
+            job_abort(j);
+            return EXIT_FAILURE;
         }
-        o = (spawn_opts){ .in_fd = prev_read, .out_fd = fds[1], .unused_fd = fds[0],
-                          .use_pgroups = jc, .pgid = pgid,
-                          .take_terminal = jc && !background, .ignore_keys = !jc && background };
-        pid = spawn(&w, ctx, &o);
-        if (close_checked(prev_read) < 0 || close_checked(fds[1]) < 0)
-            ok = false;
-        prev_read = fds[0];
-        if (pid < 0) {
-            ok = false;
-            break;
-        }
-        jobs_add_proc(j, pid);
-        started++;
-        if (jc && i == 0) {
-            pgid = pid;
-            jobs_set_pgid(j, pid);
-        }
-        if (!ok)
-            break;
-    }
-    if (close_checked(prev_read) < 0)
-        ok = false;
 
-    if (!ok || started != count) {
-        jobs_abort(j);
-        return EXIT_GENERAL;
+        pid_t pid = fork();
+        if (pid < 0) {
+            fprintf(stderr, "mysh: fork: %s\n", strerror(errno));
+            close_fd(prev_read);
+            close_fd(pipe_fds[0]);
+            close_fd(pipe_fds[1]);
+            job_abort(j);
+            return EXIT_FAILURE;
+        }
+        if (pid == 0) {
+            child_io io = {.in = prev_read, .out = pipe_fds[1], .unused = pipe_fds[0]};
+            run_child(&pl->commands[i], io, job_pgid(j), background, sh);
+        }
+
+        job_add_process(j, pid);
+        close_fd(prev_read);
+        close_fd(pipe_fds[1]);
+        prev_read = pipe_fds[0];
     }
+
     if (background) {
-        jobs_background(j, jc);
+        job_run_background(j);
         return 0;
     }
-    return jobs_run_foreground(j);
+    return job_run_foreground(j);
 }
 
-static int exec_builtin_inline(const simple_command *s, exec_ctx *ctx)
+// Встроенная команда без конвейера: выполняется в самом интерпретаторе, поэтому её перенаправления временные - дескрипторы потом возвращаются.
+static int run_builtin_here(const command *c, shell_state *sh)
 {
-    redir_saved saved;
-    int rc;
+    char **argv = build_argv(c);
+    int code = EXIT_REDIRECT_FAILED;
 
-    if (redir_save(&saved) < 0)
-        return EXIT_GENERAL;
-    if (redir_apply(s->redirs, s->redirs_count) < 0)
-        rc = EXIT_GENERAL;
-    else
-        rc = builtin_run(s, ctx); 
-    if (redir_restore(&saved) < 0 && rc == 0)
-        rc = EXIT_GENERAL;
-    return rc;
-}
-
-static bool is_exit_command(const pipeline *pl)
-{
-    return pl->count == 1 && pl->commands[0].type == CMD_SIMPLE &&
-           strcmp(pl->commands[0].as.simple.argv[0], "exit") == 0;
-}
-
-static int exec_pipeline(const pipeline *pl, exec_ctx *ctx, bool background)
-{
-    const command *c = &pl->commands[0];
-
-    jobs_reap();
-    if (!is_exit_command(pl))
-        ctx->exit_warned = false;
-    if (pl->count == 1 && !background && c->type == CMD_SIMPLE && builtin_exists(c->as.simple.argv[0]))
-        return exec_builtin_inline(&c->as.simple, ctx);
-    return launch(pl, NULL, ctx, background);
-}
-
-static int exec_and_or(const and_or *ao, exec_ctx *ctx)
-{
-    int rc = exec_pipeline(&ao->pipelines[0], ctx, false);
-
-    ctx->last_status = rc;
-    for (size_t i = 0; i < ao->count - 1 && !ctx->exit_requested; i++) {
-        bool run = ao->ops[i] == AND_IF_OP ? rc == 0 : rc != 0;
-
-        if (run) {
-            rc = exec_pipeline(&ao->pipelines[i + 1], ctx, false);
-            ctx->last_status = rc;
+    if (strcmp(argv[0], "exec") == 0) {
+        if (redirect_apply(c->redirs, c->redir_count))
+            code = builtin_run(argv, sh);
+    } else {
+        saved_fds saved;
+        if (redirect_save(&saved)) {
+            if (redirect_apply(c->redirs, c->redir_count))
+                code = builtin_run(argv, sh);
+            redirect_restore(&saved);
         }
     }
-    return rc;
+    free(argv);
+    return code;
 }
 
-static int exec_background(const and_or *ao, exec_ctx *ctx)
+// обход дерева
+
+static int run_pipeline(const pipeline *pl, shell_state *sh)
+{
+    if (pl->count == 1 && is_builtin_command(&pl->commands[0]))
+        return run_builtin_here(&pl->commands[0], sh);
+    return launch_job(pl, ast_pipeline_text(pl), false, sh);
+}
+
+static int run_and_or(const and_or *ao, shell_state *sh)
+{
+    int code = run_pipeline(&ao->pipelines[0], sh);
+    sh->last_status = code;
+
+    for (size_t i = 1; i < ao->count && !sh->exit_requested; i++) {
+        bool need_success = ao->ops[i - 1] == OP_AND;
+
+        if ((code == 0) == need_success) {
+            code = run_pipeline(&ao->pipelines[i], sh);
+            sh->last_status = code;
+        }
+    }
+    return code;
+}
+
+static int run_background(const and_or *ao, shell_state *sh)
 {
     if (ao->count == 1)
-        return exec_pipeline(&ao->pipelines[0], ctx, true);
-    return launch(NULL, ao, ctx, true);
+        return launch_job(&ao->pipelines[0], ast_pipeline_text(&ao->pipelines[0]), true, sh);
+
+    // a && b & выполняется как (a && b) &
+    list_item item = {.body = *ao};
+    ast_list body = {.items = &item, .count = 1};
+    command subshell = {.kind = CMD_SUBSHELL, .body = &body};
+    pipeline pl = {.commands = &subshell, .count = 1};
+    return launch_job(&pl, ast_and_or_text(ao), true, sh);
 }
 
-int exec_list(const ast_list *list, exec_ctx *ctx)
+int exec_list(const ast_list *list, shell_state *sh)
 {
-    int rc = 0;
+    int code = 0;
 
-    for (size_t i = 0; i < list->count && !ctx->exit_requested; i++) {
-        if (list->seps[i] == SEP_BG)
-            rc = exec_background(&list->items[i], ctx);
-        else
-            rc = exec_and_or(&list->items[i], ctx);
-        ctx->last_status = rc;
+    for (size_t i = 0; i < list->count && !sh->exit_requested; i++) {
+        const list_item *item = &list->items[i];
+
+        code = item->background ? run_background(&item->body, sh) : run_and_or(&item->body, sh);
+        sh->last_status = code;
     }
-    return rc;
+    return code;
 }
