@@ -1,62 +1,68 @@
 /*
-    builtins.c - встроенные команды: cd, pwd, echo, help, exit, jobs, fg, bg,
-    kill, wait.
+    builtins.c - встроенные команды
 
-    Встроенная команда выполняется самим интерпретатором (или дочерним
-    процессом, если она стоит в конвейере, подоболочке или запущена в фоне).
-    Интерфейс модуля (builtin_exists, builtin_run) объявлен в executor.h.
+    Каждая команда - функция bi_<имя>(argc, argv, sh), возвращающая код возврата. 
+    Таблица BUILTINS связывает имя с функцией и строкой справки.
 */
-#include "executor.h"
+#include "builtins.h"
 
 #include <ctype.h>
 #include <errno.h>
-#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "jobs.h"
 
-#define EXIT_GENERAL      1
-#define EXIT_USAGE        2   // неверное использование команды
-#define EXIT_NO_SUCH_JOB  127 // wait: нет такого задания или процесса
-#define EXIT_RANGE        256 // код выхода приводится к 0..255
-#define CWD_BUF_INIT      128
-#define MAX_SIGNAL        64
+#define EXIT_USAGE 2   // неверные аргументы
+#define EXIT_CANNOT_EXECUTE 126
+#define EXIT_NOT_FOUND 127 // exec: нет программы; wait: нет задания
+#define EXIT_CODE_RANGE 256 // код выхода приводится к 0..255
+#define CWD_INITIAL_SIZE 256
+#define UMASK_MAX 0777
+#define MAX_SIGNAL 64
 
-typedef int (*builtin_fn)(int argc, char **argv, exec_ctx *ctx);
+typedef int (*builtin_fn)(int argc, char **argv, shell_state *sh);
 
 typedef struct {
     const char *name;
     builtin_fn fn;
+    const char *usage;
     const char *help;
 } builtin;
 
-static int bi_cd(int argc, char **argv, exec_ctx *ctx);
-static int bi_pwd(int argc, char **argv, exec_ctx *ctx);
-static int bi_echo(int argc, char **argv, exec_ctx *ctx);
-static int bi_help(int argc, char **argv, exec_ctx *ctx);
-static int bi_exit(int argc, char **argv, exec_ctx *ctx);
-static int bi_jobs(int argc, char **argv, exec_ctx *ctx);
-static int bi_fg(int argc, char **argv, exec_ctx *ctx);
-static int bi_bg(int argc, char **argv, exec_ctx *ctx);
-static int bi_kill(int argc, char **argv, exec_ctx *ctx);
-static int bi_wait(int argc, char **argv, exec_ctx *ctx);
+static int bi_cd(int argc, char **argv, shell_state *sh);
+static int bi_pwd(int argc, char **argv, shell_state *sh);
+static int bi_echo(int argc, char **argv, shell_state *sh);
+static int bi_help(int argc, char **argv, shell_state *sh);
+static int bi_exit(int argc, char **argv, shell_state *sh);
+static int bi_exec(int argc, char **argv, shell_state *sh);
+static int bi_umask(int argc, char **argv, shell_state *sh);
+static int bi_jobs(int argc, char **argv, shell_state *sh);
+static int bi_fg(int argc, char **argv, shell_state *sh);
+static int bi_bg(int argc, char **argv, shell_state *sh);
+static int bi_kill(int argc, char **argv, shell_state *sh);
+static int bi_wait(int argc, char **argv, shell_state *sh);
+static int bi_disown(int argc, char **argv, shell_state *sh);
 
 static const builtin BUILTINS[] = {
-    { "cd", bi_cd, "cd [каталог] сменить текущий каталог (без аргумента - $HOME)" },
-    { "pwd", bi_pwd, "pwd вывести текущий каталог" },
-    { "echo", bi_echo, "echo [-n] [аргументы] вывести аргументы (-n: без перевода строки)" },
-    { "help", bi_help, "help эта справка" },
-    { "exit", bi_exit, "exit [код] завершить интерпретатор" },
-    { "jobs", bi_jobs, "jobs список заданий" },
-    { "fg", bi_fg, "fg [%n] перевести задание на передний план" },
-    { "bg", bi_bg, "bg [%n] продолжить остановленное задание в фоне" },
-    { "kill", bi_kill, "kill [-s СИГНАЛ | -СИГНАЛ] цель ... послать сигнал процессу или заданию" },
-    { "wait", bi_wait, "wait [pid|%n] дождаться завершения заданий" },
+    { "cd", bi_cd, "cd [каталог]", "сменить текущий каталог (без аргумента - $HOME)" },
+    { "pwd", bi_pwd, "pwd", "вывести текущий каталог" },
+    { "echo", bi_echo, "echo [-n] [аргументы]", "вывести аргументы (-n: без перевода строки)" },
+    { "help", bi_help, "help", "эта справка" },
+    { "exit", bi_exit, "exit [код]", "завершить интерпретатор" },
+    { "jobs", bi_jobs, "jobs", "список заданий" },
+    { "fg", bi_fg, "fg [%n]", "перевести задание на передний план" },
+    { "bg", bi_bg, "bg [%n]", "продолжить остановленное задание в фоне" },
+    { "kill", bi_kill, "kill [-s СИГНАЛ | -СИГНАЛ] цель ...", "послать сигнал процессу или заданию" },
+    { "wait", bi_wait, "wait [pid|%n]", "дождаться завершения заданий" },
+    { "exec", bi_exec, "exec [команда [аргументы...]]", "заменить интерпретатор программой" },
+    { "umask", bi_umask, "umask [маска]", "вывести или установить маску прав" },
+    { "disown", bi_disown, "disown [%n]", "удалить задание из списка заданий" }
 };
 #define BUILTINS_COUNT (sizeof BUILTINS / sizeof BUILTINS[0])
 
@@ -73,27 +79,29 @@ bool builtin_exists(const char *name)
     return find_builtin(name) != NULL;
 }
 
-int builtin_run(const simple_command *s, exec_ctx *ctx)
+int builtin_run(char **argv, shell_state *sh)
 {
-    const builtin *b = find_builtin(s->argv[0]);
-    int rc = b->fn((int)s->argv_count, s->argv, ctx);
+    const builtin *b = find_builtin(argv[0]);
+    int argc = 0;
+
+    while (argv[argc] != NULL)
+        argc++;
+    int code = b->fn(argc, argv, sh);
 
     if (fflush(stdout) != 0) {
-        fprintf(stderr, "mysh: %s: write error: %s\n", s->argv[0], strerror(errno));
+        fprintf(stderr, "mysh: %s: write error: %s\n", argv[0], strerror(errno));
         clearerr(stdout);
-        if (rc == 0)
-            rc = EXIT_GENERAL;
+        if (code == 0)
+            code = EXIT_FAILURE;
     }
-    return rc;
+    return code;
 }
 
 // cd, pwd
 
 static char *current_dir(void)
 {
-    size_t size = CWD_BUF_INIT;
-
-    for (;;) {
+    for (size_t size = CWD_INITIAL_SIZE;; size *= 2) {
         char *buf = malloc(size);
 
         if (buf == NULL)
@@ -103,58 +111,54 @@ static char *current_dir(void)
         free(buf);
         if (errno != ERANGE)
             return NULL;
-        size *= 2;
     }
 }
 
-static int bi_cd(int argc, char **argv, exec_ctx *ctx)
+static void set_env(const char *name, const char *value)
 {
-    const char *dir;
-    char *old, *now;
+    if (value != NULL && setenv(name, value, 1) < 0)
+        fprintf(stderr, "mysh: cd: setenv: %s\n", strerror(errno));
+}
 
-    (void)ctx;
+static int bi_cd(int argc, char **argv, shell_state *sh)
+{
+    (void)sh;
     if (argc > 2) {
         fprintf(stderr, "mysh: cd: too many arguments\n");
-        return EXIT_GENERAL;
+        return EXIT_FAILURE;
     }
-    if (argc == 2) {
-        dir = argv[1];
-    } else {
-        dir = getenv("HOME");
-        if (dir == NULL) {
-            fprintf(stderr, "mysh: cd: HOME not set\n");
-            return EXIT_GENERAL;
-        }
+    
+    const char *dir = argc == 2 ? argv[1] : getenv("HOME");
+    if (dir == NULL) {
+        fprintf(stderr, "mysh: cd: HOME not set\n");
+        return EXIT_FAILURE;
     }
-    old = current_dir();
+
+    char *old = current_dir();
     if (chdir(dir) < 0) {
         fprintf(stderr, "mysh: cd: %s: %s\n", dir, strerror(errno));
         free(old);
-        return EXIT_GENERAL;
+        return EXIT_FAILURE;
     }
-    now = current_dir();
-    if (now != NULL && setenv("PWD", now, 1) < 0)
-        fprintf(stderr, "mysh: cd: setenv: %s\n", strerror(errno));
-    if (old != NULL && setenv("OLDPWD", old, 1) < 0)
-        fprintf(stderr, "mysh: cd: setenv: %s\n", strerror(errno));
+    char *now = current_dir();
+    set_env("OLDPWD", old);
+    set_env("PWD", now);
     free(old);
     free(now);
     return 0;
 }
 
-static int bi_pwd(int argc, char **argv, exec_ctx *ctx)
+static int bi_pwd(int argc, char **argv, shell_state *sh)
 {
-    char *dir;
-
-    (void)ctx;
+    (void)sh;
     if (argc > 1 && argv[1][0] == '-' && argv[1][1] != '\0') {
         fprintf(stderr, "mysh: pwd: %s: invalid option\n", argv[1]);
         return EXIT_USAGE;
     }
-    dir = current_dir();
+    char *dir = current_dir();
     if (dir == NULL) {
-        fprintf(stderr, "mysh: pwd: error retrieving current directory: %s\n", strerror(errno));
-        return EXIT_GENERAL;
+        fprintf(stderr, "mysh: pwd: %s\n", strerror(errno));
+        return EXIT_FAILURE;
     }
     puts(dir);
     free(dir);
@@ -162,52 +166,58 @@ static int bi_pwd(int argc, char **argv, exec_ctx *ctx)
 }
 
 // echo, help
-static bool is_n_option(const char *a)
+static bool is_n_option(const char *arg)
 {
-    if (a[0] != '-' || a[1] != 'n')
+    if (arg[0] != '-' || arg[1] != 'n')
         return false;
-    for (const char *p = a + 1; *p != '\0'; p++)
+    for (const char *p = arg + 1; *p != '\0'; p++)
         if (*p != 'n')
             return false;
     return true;
 }
 
-static int bi_echo(int argc, char **argv, exec_ctx *ctx)
+static int bi_echo(int argc, char **argv, shell_state *sh)
 {
     bool newline = true;
     int i = 1;
 
-    (void)ctx;
+    (void)sh;
     while (i < argc && is_n_option(argv[i])) {
         newline = false;
         i++;
     }
     for (int first = i; i < argc; i++) {
         if (i > first)
-            fputc(' ', stdout);
+            putchar(' ');
         fputs(argv[i], stdout);
     }
     if (newline)
-        fputc('\n', stdout);
+        putchar('\n');
     return 0;
 }
 
-static int bi_help(int argc, char **argv, exec_ctx *ctx)
+static int bi_help(int argc, char **argv, shell_state *sh)
 {
     (void)argc;
     (void)argv;
-    (void)ctx;
+    (void)sh;
     puts("mysh: встроенные команды");
     for (size_t i = 0; i < BUILTINS_COUNT; i++)
-        printf("  %s\n", BUILTINS[i].help);
+        printf(" %-38s %s\n",BUILTINS[i].usage ,BUILTINS[i].help);
     return 0;
 }
 
-// exit
+// exit, exec, umask
 
-static int bi_exit(int argc, char **argv, exec_ctx *ctx)
+static void request_exit(shell_state *sh, int code)
 {
-    long long code = ctx->last_status;
+    sh->exit_requested = true;
+    sh->exit_code = code;
+}
+
+static int bi_exit(int argc, char **argv, shell_state *sh)
+{
+    long long code = sh->last_status;
 
     if (argc > 1) {
         char *end;
@@ -219,72 +229,92 @@ static int bi_exit(int argc, char **argv, exec_ctx *ctx)
             code = EXIT_USAGE;
         } else if (argc > 2) {
             fprintf(stderr, "mysh: exit: too many arguments\n");
-
-            if (!ctx->job_control) {
-                ctx->exit_requested = true;
-                ctx->exit_code = EXIT_GENERAL;
-            }
-            return EXIT_GENERAL;
+            if (!sh->interactive)
+                request_exit(sh, EXIT_FAILURE);
+            return EXIT_FAILURE;
         }
     }
-    if (ctx->job_control && jobs_has_stopped() && !ctx->exit_warned) {
+    // Первая попытка выйти при остановленных заданиях - только предупреждение.
+    if (sh->job_control && jobs_have_stopped() && !sh->exit_warned) {
         fprintf(stderr, "mysh: There are stopped jobs.\n");
-        ctx->exit_warned = true;
-        return EXIT_GENERAL;
+        sh->exit_warned = true;
+        return EXIT_FAILURE;
     }
-    if (ctx->job_control)
+    if (sh->interactive)
         fprintf(stderr, "exit\n");
 
-    ctx->exit_requested = true;
-    ctx->exit_code = (int)(((code % EXIT_RANGE) + EXIT_RANGE) % EXIT_RANGE);
-    return ctx->exit_code;
+    sh->exit_requested = true;
+    request_exit(sh, (int)(((code % EXIT_CODE_RANGE) + EXIT_CODE_RANGE) % EXIT_CODE_RANGE));
+    return sh->exit_code;
+}
+static int bi_exec(int argc, char **argv, shell_state *sh)
+{
+    if (argc == 1)
+        return 0;
+
+    fflush(NULL);
+    jobs_reset_signals();
+    execvp(argv[1], argv + 1);
+
+    int err = errno;
+    int code = err == ENOENT ? EXIT_NOT_FOUND : EXIT_CANNOT_EXECUTE;
+    struct stat st;
+    if (err == ENOENT && strchr(argv[1], '/') == NULL)
+        fprintf(stderr, "mysh: exec: %s: not found\n", argv[1]);
+    else if (err == EACCES && stat(argv[1], &st) == 0 && S_ISDIR(st.st_mode))
+        fprintf(stderr, "mysh: exec: %s: cannot execute: Is a directory\n", argv[1]);
+    else
+        fprintf(stderr, "mysh: exec: %s: %s\n", argv[1], strerror(err));
+
+    if (sh->interactive)
+        jobs_init(true);
+    else
+        request_exit(sh, code);
+    return code;
 }
 
-// задания
-
-static job *resolve_spec(const char *who, const char *spec)
+static int bi_umask(int argc, char **argv, shell_state *sh)
 {
-    job *j;
+    (void)sh;
+    if (argc == 1) {
+        mode_t mask = umask(0);
+        umask(mask);
+        printf("%04o\n", (unsigned)mask);
+        return 0;
+    }
 
-    if (spec == NULL || strcmp(spec, "%+") == 0 || strcmp(spec, "%%") == 0 || strcmp(spec, "%") == 0) {
-        j = jobs_current();
-        if (j == NULL)
-            fprintf(stderr, "mysh: %s: current: no such job\n", who);
-        return j;
+    char *end;
+    long mask = strtol(argv[1], &end, 8);
+    bool octal = argv[1][0] != '\0' && strspn(argv[1], "01234567") == strlen(argv[1]);
+    if (!octal || *end != '\0' || mask > UMASK_MAX) {
+        fprintf(stderr, "mysh: umask: %s: octal number out of range\n", argv[1]);
+        return EXIT_FAILURE;
     }
-    if (strcmp(spec, "%-") == 0) {
-        j = jobs_previous();
-        if (j == NULL)
-            fprintf(stderr, "mysh: %s: previous: no such job\n", who);
-        return j;
-    }
-    if (spec[0] == '%' && isdigit((unsigned char)spec[1])) {
-        char *end;
-        long id = strtol(spec + 1, &end, 10);
-
-        if (*end == '\0' && id <= INT_MAX && (j = jobs_by_id((int)id)) != NULL)
-            return j;
-    }
-    fprintf(stderr, "mysh: %s: %s: no such job\n", who, spec);
-    return NULL;
+    umask((mode_t)mask);
+    return 0;
 }
 
-static int bi_jobs(int argc, char **argv, exec_ctx *ctx)
+// задания: jobs, fg, bg, disown
+
+static void no_such_job(const char *who, const char *spec)
 {
-    (void)ctx;
+    fprintf(stderr, "mysh: %s: %s: no such job\n", who, spec == NULL ? "current" : spec);
+}
+
+static int bi_jobs(int argc, char **argv, shell_state *sh)
+{
+    (void)sh;
     if (argc > 1) {
         fprintf(stderr, "mysh: jobs: %s: invalid option\n", argv[1]);
         return EXIT_USAGE;
     }
-    jobs_print_all(stdout);
+    jobs_print();
     return 0;
 }
 
-static job *job_for_fg_bg(const char *who, int argc, char **argv, exec_ctx *ctx)
+static job *job_for_fg_bg(const char *who, int argc, char **argv, shell_state *sh)
 {
-    job *j;
-
-    if (!ctx->job_control) {
+    if (!sh->job_control) {
         fprintf(stderr, "mysh: %s: no job control\n", who);
         return NULL;
     }
@@ -292,36 +322,62 @@ static job *job_for_fg_bg(const char *who, int argc, char **argv, exec_ctx *ctx)
         fprintf(stderr, "mysh: %s: too many arguments\n", who);
         return NULL;
     }
-    j = resolve_spec(who, argc == 2 ? argv[1] : NULL);
-    if (j != NULL && job_get_state(j) == JOB_DONE) {
-        fprintf(stderr, "mysh: %s: job has terminated\n", who);
-        return NULL;
-    }
+    
+    const char *spec = argc == 2 ? argv[1] : NULL;
+    job *j = jobs_find(spec);
+    if (j == NULL)
+        no_such_job(who, spec);
     return j;
 }
 
-static int bi_fg(int argc, char **argv, exec_ctx *ctx)
+static int bi_fg(int argc, char **argv, shell_state *sh)
 {
-    job *j = job_for_fg_bg("fg", argc, argv, ctx);
+    job *j = job_for_fg_bg("fg", argc, argv, sh);
 
     if (j == NULL)
-        return EXIT_GENERAL;
+        return EXIT_FAILURE;
     puts(job_text(j));
     fflush(stdout);
-    return jobs_continue_foreground(j);
+    return job_continue(j, true);
 }
 
-static int bi_bg(int argc, char **argv, exec_ctx *ctx)
+static int bi_bg(int argc, char **argv, shell_state *sh)
 {
-    job *j = job_for_fg_bg("bg", argc, argv, ctx);
+    job *j = job_for_fg_bg("bg", argc, argv, sh);
 
     if (j == NULL)
-        return EXIT_GENERAL;
+        return EXIT_FAILURE;
     if (job_get_state(j) == JOB_RUNNING) {
-        fprintf(stderr, "mysh: bg: job %d already in background\n", job_id(j));
+        fprintf(stderr, "mysh: bg: job %d already in background\n", job_number(j));
         return 0;
     }
-    return jobs_continue_background(j);
+    return job_continue(j, false);
+}
+
+static int bi_disown(int argc, char **argv, shell_state *sh)
+{
+    int code = 0;
+
+    (void)sh;
+    if (argc == 1) {
+        job *j = jobs_find(NULL);
+        if (j == NULL) {
+            no_such_job("disown", NULL);
+            return EXIT_FAILURE;
+        }
+        job_disown(j);
+        return 0;
+    }
+    for (int i = 1; i < argc; i++) {
+        job *j = jobs_find(argv[i]);
+        if (j == NULL) {
+            no_such_job("disown", argv[i]);
+            code = EXIT_FAILURE;
+        } else {
+            job_disown(j);
+        }
+    }
+    return code;
 }
 
 // kill
@@ -329,7 +385,7 @@ static int bi_bg(int argc, char **argv, exec_ctx *ctx)
 static const struct {
     const char *name;
     int number;
-} SIGNAMES[] = {
+} SIGNAL_NAMES[] = {
     { "HUP", SIGHUP }, { "INT", SIGINT }, { "QUIT", SIGQUIT }, { "ILL", SIGILL },
     { "TRAP", SIGTRAP }, { "ABRT", SIGABRT }, { "BUS", SIGBUS }, { "FPE", SIGFPE },
     { "KILL", SIGKILL }, { "USR1", SIGUSR1 }, { "SEGV", SIGSEGV }, { "USR2", SIGUSR2 },
@@ -337,7 +393,7 @@ static const struct {
     { "CONT", SIGCONT }, { "STOP", SIGSTOP }, { "TSTP", SIGTSTP }, { "TTIN", SIGTTIN },
     { "TTOU", SIGTTOU },
 };
-#define SIGNAMES_COUNT (sizeof SIGNAMES / sizeof SIGNAMES[0])
+#define SIGNAL_NAMES_COUNT (sizeof SIGNAL_NAMES / sizeof SIGNAL_NAMES[0])
 
 static int parse_signal(const char *spec)
 {
@@ -349,130 +405,123 @@ static int parse_signal(const char *spec)
     }
     if (strncasecmp(spec, "SIG", 3) == 0)
         spec += 3;
-    for (size_t i = 0; i < SIGNAMES_COUNT; i++)
-        if (strcasecmp(spec, SIGNAMES[i].name) == 0)
-            return SIGNAMES[i].number;
+    for (size_t i = 0; i < SIGNAL_NAMES_COUNT; i++)
+        if (strcasecmp(spec, SIGNAL_NAMES[i].name) == 0)
+            return SIGNAL_NAMES[i].number;
     return -1;
-}
-
-static int parse_kill_options(int argc, char **argv, int *sig, int *rc)
-{
-    int i = 1;
-
-    for (; i < argc; i++) {
-        const char *a = argv[i];
-        const char *spec;
-
-        if (strcmp(a, "--") == 0) {
-            i++;
-            break;
-        }
-        if (strcmp(a, "-s") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "mysh: kill: -s: option requires an argument\n");
-                *rc = EXIT_GENERAL;
-                return -1;
-            }
-            spec = argv[++i];
-        } else if (a[0] == '-' && a[1] != '\0') {
-            spec = a + 1;
-        } else {
-            break;
-        }
-        *sig = parse_signal(spec);
-        if (*sig < 0) {
-            fprintf(stderr, "mysh: kill: %s: invalid signal specification\n", spec);
-            *rc = EXIT_GENERAL;
-            return -1;
-        }
-    }
-    if (i >= argc) {
-        fprintf(stderr, "mysh: kill: usage: kill [-s sigspec | -sigspec] pid | %%jobspec ...\n");
-        *rc = EXIT_USAGE;
-        return -1;
-    }
-    return i;
 }
 
 static bool parse_pid(const char *s, pid_t *pid)
 {
     char *end;
-    long n;
 
     if (!isdigit((unsigned char)s[0]))
         return false;
     errno = 0;
-    n = strtol(s, &end, 10);
-    if (*end != '\0' || errno == ERANGE || n > INT_MAX)
+    long n = strtol(s, &end, 10);
+    if (*end != '\0' || errno == ERANGE || n != (pid_t)n)
         return false;
     *pid = (pid_t)n;
     return true;
 }
 
-static int bi_kill(int argc, char **argv, exec_ctx *ctx)
+static int kill_job(const char *spec, int sig)
 {
-    int sig = SIGTERM, rc = 0;
-    int i = parse_kill_options(argc, argv, &sig, &rc);
+    job *j = jobs_find(spec);
 
-    (void)ctx;
-    if (i < 0)
-        return rc;
+    if (j == NULL) {
+        no_such_job("kill", spec);
+        return EXIT_FAILURE;
+    }
+    bool stopped = job_get_state(j) == JOB_STOPPED;
+    if (job_signal(j, sig) < 0) {
+        fprintf(stderr, "mysh: kill: %s: %s\n", spec, strerror(errno));
+        return EXIT_FAILURE;
+    }
+    if (stopped && sig != SIGKILL && sig != SIGCONT)
+        job_signal(j, SIGCONT);
+    return 0;
+}
+
+static int bi_kill(int argc, char **argv, shell_state *sh)
+{
+    int sig = SIGTERM;
+    int i = 1;
+
+    (void)sh;
+    if (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
+        const char *spec = argv[i] + 1;
+
+        if (strcmp(argv[i], "-s") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "mysh: kill: -s: option requires an argument\n");
+                return EXIT_FAILURE;
+            }
+            spec = argv[++i];
+        }
+        sig = parse_signal(spec);
+        if (sig < 0) {
+            fprintf(stderr, "mysh: kill: %s: invalid signal specification\n", spec);
+            return EXIT_FAILURE;
+        }
+        i++;
+    }
+    if (i >= argc) {
+        fprintf(stderr, "mysh: kill: usage: kill [-s sigspec | -sigspec] pid | jobspec ...\n");
+        return EXIT_USAGE;
+    }
+
+    int code = 0;
     for (; i < argc; i++) {
-        const char *target = argv[i];
         pid_t pid;
 
-        if (target[0] == '%') {
-            job *j = resolve_spec("kill", target);
-
-            if (j == NULL) {
-                rc = EXIT_GENERAL;
-            } else if (jobs_signal(j, sig) < 0) {
-                fprintf(stderr, "mysh: kill: %s: %s\n", target, strerror(errno));
-                rc = EXIT_GENERAL;
-            }
-        } else if (!parse_pid(target, &pid)) {
-            fprintf(stderr, "mysh: kill: %s: arguments must be process or job IDs\n", target);
-            rc = EXIT_GENERAL;
+        if (argv[i][0] == '%') {
+            if (kill_job(argv[i], sig) != 0)
+                code = EXIT_FAILURE;
+        } else if (!parse_pid(argv[i], &pid)) {
+            fprintf(stderr, "mysh: kill: %s: arguments must be process or job IDs\n", argv[i]);
+            code = EXIT_FAILURE;
         } else if (kill(pid, sig) < 0) {
             fprintf(stderr, "mysh: kill: (%d) - %s\n", (int)pid, strerror(errno));
-            rc = EXIT_GENERAL;
+            code = EXIT_FAILURE;
         }
     }
-    return rc;
+    return code;
 }
 
 // wait
 
-static int bi_wait(int argc, char **argv, exec_ctx *ctx)
+static int bi_wait(int argc, char **argv, shell_state *sh)
 {
-    int rc = 0;
+    int code = 0;
 
-    (void)ctx;
+    (void)sh;
     if (argc == 1) {
         jobs_wait_all();
         return 0;
     }
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
-        pid_t pid = 0;
+        pid_t pid;
         job *j;
 
         if (arg[0] == '%') {
-            j = resolve_spec("wait", arg);
+            j = jobs_find(arg);
             if (j == NULL) {
-                rc = EXIT_NO_SUCH_JOB;
+                no_such_job("wait", arg);
+                code = EXIT_NOT_FOUND;
                 continue;
             }
         } else if (!parse_pid(arg, &pid)) {
             fprintf(stderr, "mysh: wait: `%s': not a pid or valid job spec\n", arg);
-            rc = EXIT_GENERAL;
+            code = EXIT_FAILURE;
             continue;
-        } else if ((j = jobs_by_pid(pid)) == NULL) {
+        } else if ((j = jobs_find_pid(pid)) == NULL) {
             fprintf(stderr, "mysh: wait: pid %s is not a child of this shell\n", arg);
-            rc = EXIT_NO_SUCH_JOB;
+            code = EXIT_NOT_FOUND;
             continue;
         }
-        rc = jobs_wait(j, pid);
+        code = job_wait(j);
     }
-    return rc;
+    return code;
 }
