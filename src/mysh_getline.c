@@ -28,7 +28,7 @@ long mysh_getline(char **buf, size_t *cap, FILE *stream)
             break;
         }
 
-        if (len + 1 >= *cap) { 
+        if (len + 1 >= *cap) {
             size_t new_cap = *cap * 2;
             char *p = realloc(*buf, new_cap);
             if (p == NULL)

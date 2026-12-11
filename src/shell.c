@@ -3,7 +3,7 @@
 
     Строки копятся в буфере pending, пока команда не станет законченной:
     лексер или парсер отвечают "не закончено", если ввод оборвался внутри
-    кавычек, скобок или после оператора вроде | и &&. 
+    кавычек, скобок или после оператора вроде | и &&.
     Законченная команда выполняется, буфер очищается.
 */
 #include "shell.h"
@@ -26,16 +26,16 @@
 #include "xalloc.h"
 
 #define EXIT_SYNTAX_ERROR 2
-#define EXIT_INTERRUPTED 130 // 128 + SIGINT: строку отменили Ctrl-C 
-#define ERROR_TEXT_SIZE 128
-#define PROMPT_SIZE 4096
+#define EXIT_INTERRUPTED  130 // 128 + SIGINT: строку отменили Ctrl-C
+#define ERROR_TEXT_SIZE   128
+#define PROMPT_SIZE       4096
 #define SECONDARY_PROMPT  "> "
-#define EOF_ERROR "mysh: syntax error: unexpected end of file\n"
+#define EOF_ERROR         "mysh: syntax error: unexpected end of file\n"
 
 typedef enum {
-    TEXT_DONE,  
+    TEXT_DONE,
     TEXT_INCOMPLETE,
-    TEXT_SYNTAX_ERROR, 
+    TEXT_SYNTAX_ERROR,
 } text_result;
 
 // Прогоняет текст через все фазы
@@ -110,7 +110,8 @@ static char *make_prompt(bool continuation)
     return prompt.data;
 }
 
-// Читает следующую строку без '\n': с терминала через редактор строки, иначе собственным mysh_getline.
+// Читает следующую строку без '\n': с терминала через редактор строки, иначе собственным
+// mysh_getline.
 static line_status read_line(const shell_state *sh, bool continuation, char **line)
 {
     if (sh->interactive) {
@@ -135,7 +136,8 @@ static line_status read_line(const shell_state *sh, bool continuation, char **li
     return LINE_OK;
 }
 
-// Конец ввода (Ctrl-D) на пустой строке. Возвращает true, если пора выйти; при остановленных заданиях первый раз только предупреждает.
+// Конец ввода (Ctrl-D) на пустой строке. Возвращает true, если пора выйти; при остановленных
+// заданиях первый раз только предупреждает.
 static bool accept_eof(shell_state *sh)
 {
     if (sh->job_control && jobs_have_stopped() && !sh->exit_warned) {

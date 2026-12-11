@@ -5,11 +5,12 @@
 
     exec_list - элементы по очереди; элемент с & уходит в фон
     run_and_or - конвейеры с учётом && и ||
-    run_pipeline - одиночная встроенная команда выполняется прямо в интерпретаторе, всё остальное - как задание
-    launch_job - fork на каждую команду конвейера, каналы между ними
-    run_child - код дочернего процесса: каналы, перенаправления, затем exec, встроенная команда или подоболочка
+    run_pipeline - одиночная встроенная команда выполняется прямо в интерпретаторе, всё остальное -
+   как задание launch_job - fork на каждую команду конвейера, каналы между ними run_child - код
+   дочернего процесса: каналы, перенаправления, затем exec, встроенная команда или подоболочка
 
-    Фоновый элемент из нескольких конвейеров (a && b &) выполняется как подоболочка (a && b) & - одним процессом и одним заданием.
+    Фоновый элемент из нескольких конвейеров (a && b &) выполняется как подоболочка (a && b) & -
+   одним процессом и одним заданием.
 */
 #include "executor.h"
 #include "redirect.h"
@@ -26,14 +27,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define EXIT_REDIRECT_FAILED 1   // не удалось открыть файл перенаправления 
-#define EXIT_CANNOT_EXECUTE 126 // команда найдена, но не может быть выполнена 
-#define EXIT_NOT_FOUND 127 // команда не найдена
+#define EXIT_REDIRECT_FAILED 1 // не удалось открыть файл перенаправления
+#define EXIT_CANNOT_EXECUTE  126 // команда найдена, но не может быть выполнена
+#define EXIT_NOT_FOUND       127 // команда не найдена
 
 // Дескрипторы, которые дочерний процесс ставит на место stdin и stdout.
 typedef struct {
-    int in; 
-    int out; 
+    int in;
+    int out;
     int unused;
 } child_io;
 
@@ -68,7 +69,8 @@ static bool is_builtin_command(const command *c)
     _exit(EXIT_CANNOT_EXECUTE);
 }
 
-// Завершает дочерний процесс, в котором выполнялся код интерпретатора (встроенная команда или подоболочка)
+// Завершает дочерний процесс, в котором выполнялся код интерпретатора (встроенная команда или
+// подоболочка)
 [[noreturn]] static void child_exit(int code, const shell_state *sh)
 {
     if (sh->exit_requested)
@@ -78,7 +80,7 @@ static bool is_builtin_command(const command *c)
     _exit(code);
 }
 
-// exec не удался: сообщение и код 127 или 126 
+// exec не удался: сообщение и код 127 или 126
 [[noreturn]] static void exec_failed(const char *name)
 {
     int err = errno;
@@ -104,7 +106,8 @@ static void move_fd(int from, int to)
         child_fail("close");
 }
 
-[[noreturn]] static void run_child(const command *c, child_io io, pid_t pgid, bool background, shell_state *sh)
+[[noreturn]] static void run_child(const command *c, child_io io, pid_t pgid, bool background,
+                                   shell_state *sh)
 {
     jobs_setup_child(pgid, !background, background && !sh->job_control);
     sh->job_control = false;
@@ -148,7 +151,8 @@ static int open_dev_null(void)
         fprintf(stderr, "mysh: /dev/null: %s\n", strerror(errno));
     return fd;
 }
-// Запускает конвейер как задание: по процессу на команду, между соседними командами - канал, text - текст для таблицы заданий.
+// Запускает конвейер как задание: по процессу на команду, между соседними командами - канал, text -
+// текст для таблицы заданий.
 static int launch_job(const pipeline *pl, char *text, bool background, shell_state *sh)
 {
     job *j = job_create(text);
@@ -197,7 +201,8 @@ static int launch_job(const pipeline *pl, char *text, bool background, shell_sta
     return job_run_foreground(j);
 }
 
-// Встроенная команда без конвейера: выполняется в самом интерпретаторе, поэтому её перенаправления временные - дескрипторы потом возвращаются.
+// Встроенная команда без конвейера: выполняется в самом интерпретаторе, поэтому её перенаправления
+// временные - дескрипторы потом возвращаются.
 static int run_builtin_here(const command *c, shell_state *sh)
 {
     char **argv = build_argv(c);

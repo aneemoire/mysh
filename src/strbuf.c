@@ -8,7 +8,7 @@
 
 #include "xalloc.h"
 
-#define STRBUF_INITIAL_CAP 32 // стартовый размер буфера, байт 
+#define STRBUF_INITIAL_CAP 32 // стартовый размер буфера, байт
 
 void strbuf_init(strbuf *b)
 {

@@ -20,7 +20,7 @@ int main(int argc, char **argv)
 {
     run_mode mode = RUN_EXECUTE;
     int arg = 1;
- 
+
     if (arg < argc && strcmp(argv[arg], "--dump-tokens") == 0) {
         mode = RUN_DUMP_TOKENS;
         arg++;
@@ -33,7 +33,7 @@ int main(int argc, char **argv)
         return shell_run_stdin(mode);
     if (arg + 2 == argc && strcmp(argv[arg], "-c") == 0)
         return shell_run_string(argv[arg + 1], mode);
- 
+
     fprintf(stderr, "usage: mysh [-c 'command'] | mysh --dump-tokens|--dump-ast [-c 'command']\n");
     return EXIT_USAGE;
 }

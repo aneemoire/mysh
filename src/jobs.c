@@ -1,10 +1,11 @@
 /*
     jobs.c - управление заданиями и их таблица.
 
-    Модель: у задания есть список процессов; 
-    состояние задания выводится из состояний процессов (Done - все завершены, Stopped - все живые остановлены, иначе Running). 
-    Статусы собираются вызовом waitpid(-1, ...) с флагами WUNTRACED | WCONTINUED: 
-    так один вызов видит и завершение, и остановку, и продолжение любого процесса, в том числе фонового.
+    Модель: у задания есть список процессов;
+    состояние задания выводится из состояний процессов (Done - все завершены, Stopped - все живые
+   остановлены, иначе Running). Статусы собираются вызовом waitpid(-1, ...) с флагами WUNTRACED |
+   WCONTINUED: так один вызов видит и завершение, и остановку, и продолжение любого процесса, в том
+   числе фонового.
 */
 #include "jobs.h"
 
@@ -18,11 +19,11 @@
 
 #include "xalloc.h"
 
-#define TTY_FD STDIN_FILENO // дескриптор терминала, с которым работает интерпретатор
-#define EXIT_SIGNAL_BASE 128 
+#define TTY_FD                  STDIN_FILENO // дескриптор терминала, с которым работает интерпретатор
+#define EXIT_SIGNAL_BASE        128
 #define EXIT_CHILD_SETUP_FAILED 126
-#define STATE_COLUMN_WIDTH 24
-#define STATE_TEXT_SIZE 64
+#define STATE_COLUMN_WIDTH      24
+#define STATE_TEXT_SIZE         64
 
 typedef struct {
     pid_t pid;
@@ -305,7 +306,7 @@ job *jobs_find_pid(pid_t pid)
                 return j;
     return NULL;
 }
-// сбор статусов 
+// сбор статусов
 
 static void record_status(pid_t pid, int status)
 {
@@ -484,7 +485,7 @@ int job_run_foreground(job *j)
 
     int code = job_exit_code(j);
     if (job_control && code == EXIT_SIGNAL_BASE + SIGINT)
-        fputc('\n', stderr); 
+        fputc('\n', stderr);
     job_remove(j);
     return code;
 }

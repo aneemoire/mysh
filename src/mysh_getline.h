@@ -6,4 +6,4 @@
 
 long mysh_getline(char **buf, size_t *cap, FILE *stream);
 
-#endif 
+#endif

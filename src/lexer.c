@@ -2,8 +2,8 @@
     lexer.c — лексический анализ
 
     Один проход по строке слева направо. Главный цикл пропускает пробелы,
-    комментарии и продолжения строки, затем читает либо оператор (по правилу самого длинного совпадения), либо слово.
-    Слово читается функцией read_word вместе со всеми кавычками внутри него.
+    комментарии и продолжения строки, затем читает либо оператор (по правилу самого длинного
+   совпадения), либо слово. Слово читается функцией read_word вместе со всеми кавычками внутри него.
  */
 
 #include "lexer.h"
@@ -15,16 +15,16 @@
 #include <string.h>
 
 #define TOKENS_INITIAL_CAP 16 // начальная ёмкость массива токенов, штук
-#define METACHARS " \t\n|&;()<>" // Символы, которые вне кавычек заканчивают слово.
+#define METACHARS          " \t\n|&;()<>" // Символы, которые вне кавычек заканчивают слово.
 
 static const struct {
     const char *text;
     token_type type;
 } OPERATORS[] = {
     {"&>>", TOK_AMP_DGREAT}, {"&&", TOK_AND_IF}, {"&>", TOK_AMP_GREAT}, {"||", TOK_OR_IF},
-    {"|&", TOK_PIPE_ERR}, {">>", TOK_DGREAT}, {"<>", TOK_LESSGREAT}, {"|", TOK_PIPE},
-    {"&", TOK_AMP}, {";", TOK_SEMI}, {"(", TOK_LPAREN}, {")", TOK_RPAREN},
-    {"<", TOK_LESS}, {">", TOK_GREAT}, {"\n", TOK_NEWLINE},
+    {"|&", TOK_PIPE_ERR},    {">>", TOK_DGREAT}, {"<>", TOK_LESSGREAT}, {"|", TOK_PIPE},
+    {"&", TOK_AMP},          {";", TOK_SEMI},    {"(", TOK_LPAREN},     {")", TOK_RPAREN},
+    {"<", TOK_LESS},         {">", TOK_GREAT},   {"\n", TOK_NEWLINE},
 };
 
 #define OPERATORS_COUNT (sizeof OPERATORS / sizeof OPERATORS[0])
@@ -33,7 +33,7 @@ static const struct {
 typedef struct {
     const char *s;
     size_t pos;
-    strbuf text;    // символы слова без кавычек 
+    strbuf text;    // символы слова без кавычек
     strbuf quoting; // для каждого символа - quote_kind
 } lexer;
 
@@ -82,7 +82,7 @@ static lex_status read_double_quoted(lexer *lx)
 
         char next = lx->s[lx->pos + 1];
         if (c == '\\' && next == '\n') {
-            lx->pos += 2; // продолжение строки внутри кавычек 
+            lx->pos += 2; // продолжение строки внутри кавычек
         } else if (c == '\\' && (next == '"' || next == '\\')) {
             add_char(lx, next, QUOTE_DOUBLE);
             lx->pos += 2;

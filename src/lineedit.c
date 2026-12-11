@@ -1,9 +1,9 @@
 /*
     lineedit.c - редактор строки
 
-    Ввод читается по байту. Строка хранится в strbuf, позиция курсора - в cursor. 
-    После правки в середине строки она перерисовывается целиком: возврат каретки, приглашение, текст, стирание хвоста экрана и перевод курсора на место. 
-    Вывод идёт в stderr, как и приглашение.
+    Ввод читается по байту. Строка хранится в strbuf, позиция курсора - в cursor.
+    После правки в середине строки она перерисовывается целиком: возврат каретки, приглашение,
+   текст, стирание хвоста экрана и перевод курсора на место. Вывод идёт в stderr, как и приглашение.
 */
 #include "lineedit.h"
 
@@ -16,30 +16,30 @@
 
 #include "strbuf.h"
 
-#define IN_FD STDIN_FILENO
+#define IN_FD  STDIN_FILENO
 #define OUT_FD STDERR_FILENO
 
 // Коды клавиш в raw mode.
-#define KEY_CTRL_C 0x03
-#define KEY_CTRL_D 0x04
-#define KEY_CTRL_H 0x08 
-#define KEY_ENTER_CR '\r'
-#define KEY_ENTER_LF '\n'
-#define KEY_ESCAPE 0x1b
+#define KEY_CTRL_C         0x03
+#define KEY_CTRL_D         0x04
+#define KEY_CTRL_H         0x08
+#define KEY_ENTER_CR       '\r'
+#define KEY_ENTER_LF       '\n'
+#define KEY_ESCAPE         0x1b
 #define KEY_CTRL_BACKSLASH 0x1c
-#define KEY_BACKSPACE 0x7f
-#define FIRST_PRINTABLE ' '
-#define LAST_PRINTABLE '~'
+#define KEY_BACKSPACE      0x7f
+#define FIRST_PRINTABLE    ' '
+#define LAST_PRINTABLE     '~'
 
 // Управляющие последовательности терминала (xterm, VT100).
-#define ESC_SEQ_INTRO '[' 
+#define ESC_SEQ_INTRO '['
 #define ESC_SS3_INTRO 'O'
-#define ARROW_RIGHT 'C'
-#define ARROW_LEFT 'D'
-#define CSI_FINAL_MIN 0x40 
+#define ARROW_RIGHT   'C'
+#define ARROW_LEFT    'D'
+#define CSI_FINAL_MIN 0x40
 #define CSI_FINAL_MAX 0x7e
-#define CLEAR_TO_END "\x1b[K"
-#define REDRAW_SIZE 32
+#define CLEAR_TO_END  "\x1b[K"
+#define REDRAW_SIZE   32
 
 typedef struct {
     const char *prompt;
@@ -80,7 +80,7 @@ static bool read_byte(unsigned char *c)
     }
 }
 
-// режим терминала 
+// режим терминала
 
 static bool enable_raw_mode(struct termios *saved)
 {
@@ -93,7 +93,7 @@ static bool enable_raw_mode(struct termios *saved)
 
     raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ISIG | IEXTEN);
     raw.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
-    raw.c_cc[VMIN] = 1; 
+    raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
 
     if (tcsetattr(IN_FD, TCSADRAIN, &raw) < 0) {
@@ -129,7 +129,7 @@ static void insert_char(editor *ed, char c)
 {
     strbuf_insert(&ed->text, ed->cursor++, c);
     if (ed->cursor == ed->text.len)
-        write_all(&c, 1); 
+        write_all(&c, 1);
     else
         redraw(ed);
 }
@@ -199,7 +199,7 @@ static line_status edit_loop(editor *ed)
             handle_escape(ed);
             break;
         case KEY_CTRL_BACKSLASH:
-            break; 
+            break;
         default:
             if (c >= FIRST_PRINTABLE && c <= LAST_PRINTABLE)
                 insert_char(ed, (char)c);

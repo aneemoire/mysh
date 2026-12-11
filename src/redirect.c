@@ -12,9 +12,9 @@
 #include <string.h>
 #include <unistd.h>
 
-#define NEW_FILE_MODE 0666 
-#define SAVED_FD_MIN 10
-#define STD_FD_COUNT 3  
+#define NEW_FILE_MODE 0666
+#define SAVED_FD_MIN  10
+#define STD_FD_COUNT  3
 
 static int open_flags(redir_kind kind)
 {

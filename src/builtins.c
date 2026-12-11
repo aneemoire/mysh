@@ -1,7 +1,7 @@
 /*
     builtins.c - встроенные команды
 
-    Каждая команда - функция bi_<имя>(argc, argv, sh), возвращающая код возврата. 
+    Каждая команда - функция bi_<имя>(argc, argv, sh), возвращающая код возврата.
     Таблица BUILTINS связывает имя с функцией и строкой справки.
 */
 #include "builtins.h"
@@ -18,13 +18,13 @@
 
 #include "jobs.h"
 
-#define EXIT_USAGE 2   // неверные аргументы
+#define EXIT_USAGE          2 // неверные аргументы
 #define EXIT_CANNOT_EXECUTE 126
-#define EXIT_NOT_FOUND 127 // exec: нет программы; wait: нет задания
-#define EXIT_CODE_RANGE 256 // код выхода приводится к 0..255
-#define CWD_INITIAL_SIZE 256
-#define UMASK_MAX 0777
-#define MAX_SIGNAL 64
+#define EXIT_NOT_FOUND      127 // exec: нет программы; wait: нет задания
+#define EXIT_CODE_RANGE     256 // код выхода приводится к 0..255
+#define CWD_INITIAL_SIZE    256
+#define UMASK_MAX           0777
+#define MAX_SIGNAL          64
 
 typedef int (*builtin_fn)(int argc, char **argv, shell_state *sh);
 
@@ -50,20 +50,19 @@ static int bi_wait(int argc, char **argv, shell_state *sh);
 static int bi_disown(int argc, char **argv, shell_state *sh);
 
 static const builtin BUILTINS[] = {
-    { "cd", bi_cd, "cd [каталог]", "сменить текущий каталог (без аргумента - $HOME)" },
-    { "pwd", bi_pwd, "pwd", "вывести текущий каталог" },
-    { "echo", bi_echo, "echo [-n] [аргументы]", "вывести аргументы (-n: без перевода строки)" },
-    { "help", bi_help, "help", "эта справка" },
-    { "exit", bi_exit, "exit [код]", "завершить интерпретатор" },
-    { "jobs", bi_jobs, "jobs", "список заданий" },
-    { "fg", bi_fg, "fg [%n]", "перевести задание на передний план" },
-    { "bg", bi_bg, "bg [%n]", "продолжить остановленное задание в фоне" },
-    { "kill", bi_kill, "kill [-s СИГНАЛ | -СИГНАЛ] цель ...", "послать сигнал процессу или заданию" },
-    { "wait", bi_wait, "wait [pid|%n]", "дождаться завершения заданий" },
-    { "exec", bi_exec, "exec [команда [аргументы...]]", "заменить интерпретатор программой" },
-    { "umask", bi_umask, "umask [маска]", "вывести или установить маску прав" },
-    { "disown", bi_disown, "disown [%n]", "удалить задание из списка заданий" }
-};
+    {"cd", bi_cd, "cd [каталог]", "сменить текущий каталог (без аргумента - $HOME)"},
+    {"pwd", bi_pwd, "pwd", "вывести текущий каталог"},
+    {"echo", bi_echo, "echo [-n] [аргументы]", "вывести аргументы (-n: без перевода строки)"},
+    {"help", bi_help, "help", "эта справка"},
+    {"exit", bi_exit, "exit [код]", "завершить интерпретатор"},
+    {"jobs", bi_jobs, "jobs", "список заданий"},
+    {"fg", bi_fg, "fg [%n]", "перевести задание на передний план"},
+    {"bg", bi_bg, "bg [%n]", "продолжить остановленное задание в фоне"},
+    {"kill", bi_kill, "kill [-s СИГНАЛ | -СИГНАЛ] цель ...", "послать сигнал процессу или заданию"},
+    {"wait", bi_wait, "wait [pid|%n]", "дождаться завершения заданий"},
+    {"exec", bi_exec, "exec [команда [аргументы...]]", "заменить интерпретатор программой"},
+    {"umask", bi_umask, "umask [маска]", "вывести или установить маску прав"},
+    {"disown", bi_disown, "disown [%n]", "удалить задание из списка заданий"}};
 #define BUILTINS_COUNT (sizeof BUILTINS / sizeof BUILTINS[0])
 
 static const builtin *find_builtin(const char *name)
@@ -127,7 +126,7 @@ static int bi_cd(int argc, char **argv, shell_state *sh)
         fprintf(stderr, "mysh: cd: too many arguments\n");
         return EXIT_FAILURE;
     }
-    
+
     const char *dir = argc == 2 ? argv[1] : getenv("HOME");
     if (dir == NULL) {
         fprintf(stderr, "mysh: cd: HOME not set\n");
@@ -203,7 +202,7 @@ static int bi_help(int argc, char **argv, shell_state *sh)
     (void)sh;
     puts("mysh: встроенные команды");
     for (size_t i = 0; i < BUILTINS_COUNT; i++)
-        printf(" %-38s %s\n",BUILTINS[i].usage ,BUILTINS[i].help);
+        printf(" %-38s %s\n", BUILTINS[i].usage, BUILTINS[i].help);
     return 0;
 }
 
@@ -322,7 +321,7 @@ static job *job_for_fg_bg(const char *who, int argc, char **argv, shell_state *s
         fprintf(stderr, "mysh: %s: too many arguments\n", who);
         return NULL;
     }
-    
+
     const char *spec = argc == 2 ? argv[1] : NULL;
     job *j = jobs_find(spec);
     if (j == NULL)
@@ -386,12 +385,11 @@ static const struct {
     const char *name;
     int number;
 } SIGNAL_NAMES[] = {
-    { "HUP", SIGHUP }, { "INT", SIGINT }, { "QUIT", SIGQUIT }, { "ILL", SIGILL },
-    { "TRAP", SIGTRAP }, { "ABRT", SIGABRT }, { "BUS", SIGBUS }, { "FPE", SIGFPE },
-    { "KILL", SIGKILL }, { "USR1", SIGUSR1 }, { "SEGV", SIGSEGV }, { "USR2", SIGUSR2 },
-    { "PIPE", SIGPIPE }, { "ALRM", SIGALRM }, { "TERM", SIGTERM }, { "CHLD", SIGCHLD },
-    { "CONT", SIGCONT }, { "STOP", SIGSTOP }, { "TSTP", SIGTSTP }, { "TTIN", SIGTTIN },
-    { "TTOU", SIGTTOU },
+    {"HUP", SIGHUP},   {"INT", SIGINT},   {"QUIT", SIGQUIT}, {"ILL", SIGILL},   {"TRAP", SIGTRAP},
+    {"ABRT", SIGABRT}, {"BUS", SIGBUS},   {"FPE", SIGFPE},   {"KILL", SIGKILL}, {"USR1", SIGUSR1},
+    {"SEGV", SIGSEGV}, {"USR2", SIGUSR2}, {"PIPE", SIGPIPE}, {"ALRM", SIGALRM}, {"TERM", SIGTERM},
+    {"CHLD", SIGCHLD}, {"CONT", SIGCONT}, {"STOP", SIGSTOP}, {"TSTP", SIGTSTP}, {"TTIN", SIGTTIN},
+    {"TTOU", SIGTTOU},
 };
 #define SIGNAL_NAMES_COUNT (sizeof SIGNAL_NAMES / sizeof SIGNAL_NAMES[0])
 

@@ -3,12 +3,12 @@
 */
 
 #include "ast.h"
- 
+
 #include <stdlib.h>
 #include <string.h>
 #include "strbuf.h"
 
-#define INDENT_WIDTH 2 
+#define INDENT_WIDTH 2
 
 // освобождение
 
@@ -65,7 +65,7 @@ static void append_word(strbuf *b, const word *w)
     const char *t = w->text;
     const char *q = w->quoting;
 
-    if (t[0] == '\0') { 
+    if (t[0] == '\0') {
         strbuf_append(b, "''");
         return;
     }
@@ -83,7 +83,7 @@ static void append_word(strbuf *b, const word *w)
             strbuf_push(b, mark);
             for (; t[i] != '\0' && q[i] == kind; i++) {
                 if (kind == QUOTE_DOUBLE && (t[i] == '"' || t[i] == '\\'))
-                    strbuf_push(b, '\\'); 
+                    strbuf_push(b, '\\');
                 strbuf_push(b, t[i]);
             }
             strbuf_push(b, mark);
@@ -152,9 +152,9 @@ static void indent(FILE *out, int depth)
 {
     fprintf(out, "%*s", depth * INDENT_WIDTH, "");
 }
- 
+
 static void dump_list(const ast_list *list, FILE *out, int depth);
- 
+
 static void dump_command(const command *c, FILE *out, int depth)
 {
     indent(out, depth);
@@ -179,7 +179,7 @@ static void dump_command(const command *c, FILE *out, int depth)
         fputs("|&\n", out);
     }
 }
- 
+
 static void dump_pipeline(const pipeline *pl, FILE *out, int depth)
 {
     if (pl->count > 1) {
@@ -190,7 +190,7 @@ static void dump_pipeline(const pipeline *pl, FILE *out, int depth)
     for (size_t i = 0; i < pl->count; i++)
         dump_command(&pl->commands[i], out, depth);
 }
- 
+
 static void dump_and_or(const and_or *ao, FILE *out, int depth)
 {
     if (ao->count > 1) {
@@ -206,7 +206,7 @@ static void dump_and_or(const and_or *ao, FILE *out, int depth)
         }
     }
 }
- 
+
 static void dump_list(const ast_list *list, FILE *out, int depth)
 {
     for (size_t i = 0; i < list->count; i++) {
@@ -217,7 +217,7 @@ static void dump_list(const ast_list *list, FILE *out, int depth)
         }
     }
 }
- 
+
 void ast_list_dump(const ast_list *list, FILE *out)
 {
     if (list->count == 0)
