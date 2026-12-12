@@ -15,7 +15,7 @@
 typedef enum {
     PARSE_OK,
     PARSE_ERROR,
-    PARSE_INCOMPLETE // строка закончилась внутри кавычек или после \ //
+    PARSE_INCOMPLETE // ввод оборвался там, где ожидалось продолжение
 } parse_status;
 
 parse_status parse(const token_list *tokens, ast_list *out, char *error, size_t error_size);

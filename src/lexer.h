@@ -41,7 +41,7 @@ typedef struct {
 
 typedef struct {
     token *items;
-    size_t count; // сколько тоекенов в списке
+    size_t count; // сколько токенов в списке
     size_t cap;   // сколько токенов может вместить список
 } token_list;
 
