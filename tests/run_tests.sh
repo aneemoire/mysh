@@ -489,7 +489,7 @@ check_run 'false & wait %1'
 check_run 'true & wait %1'
 check_run "sh -c 'exit 5' & wait %1"
 check_run "sh -c 'exit 5' & wait %1; echo after"
-check_run 'echo a & echo b & wait'
+check_run 'echo a & sleep 0.1; echo b & wait'
 check_run 'true & true; wait; echo ok'
 check_run 'wait'
 check_run 'wait %1'
